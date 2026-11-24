@@ -45,9 +45,9 @@ MOVE_KEYS = {
 CAM_TILT_DEG_PER_SEC = 45.0  # Kecepatan gerak sudut kamera saat tombol Q/E ditahan
 
 KEY_TIMEOUT = 0.8         # detik: tombol "ditahan" dianggap lepas jika heartbeat berhenti
-MAX_LINEAR = 0.50         # m/s, sama dengan MAX_SPEED di firmware kontrol
-BASE_LINEAR = 0.40        # m/s kecepatan maju mundur dasar (ditingkatkan dari 0.30)
-BASE_ANGULAR = 0.80        # rad/s kecepatan belok dasar (ditingkatkan dari 1.2 agar bertenaga saat spot-turn)
+MAX_LINEAR = 2.0         # m/s, sama dengan MAX_SPEED di firmware kontrol
+BASE_LINEAR = 0.50        # m/s kecepatan maju mundur dasar (ditingkatkan dari 0.30)
+BASE_ANGULAR = 2.0        # rad/s kecepatan belok dasar (ditingkatkan dari 1.2 agar bertenaga saat spot-turn)
 REF_AREA = 320 * 240      # resolusi acuan ambang area (QVGA)
 GRIP_AREA_REF = 12000     # luas bbox (QVGA) saat target dianggap sudah dalam jangkauan gripper
 
