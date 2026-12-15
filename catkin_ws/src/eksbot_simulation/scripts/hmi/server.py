@@ -9,12 +9,14 @@ Endpoint:
   GET  /stream.mjpg    -> video MJPEG (frame kamera BERSIH; HUD digambar di browser)
   GET  /api/state      -> telemetri JSON (dipolling browser ~10 Hz)
   GET  /api/hsv        -> range threshold warna HSV untuk kalibrasi
+  GET  /api/pid        -> parameter PID tracking & auto-tilt kamera
   GET  /api/health     -> status singkat untuk diagnosa developer
   POST /api/keys       -> {"codes": ["KeyW", ...]} tombol gerak yang ditahan (heartbeat)
   POST /api/action     -> {"name": "...", "value": ...}
   POST /api/lock       -> {"x": 0..1, "y": 0..1} klik target pada video
   POST /api/crosshair  -> {"style","color","size","gap","thickness","dx","dy","visible"}
   POST /api/hsv        -> set batas threshold HSV real-time tanpa restart
+  POST /api/pid        -> set parameter PID real-time tanpa restart
 """
 
 import json
@@ -232,6 +234,8 @@ class HMIServer:
                     if hasattr(server.controller, "vision") and server.controller.vision:
                         return self._send(200, server.controller.vision.get_hsv_ranges())
                     return self._send(200, {"active": "RED", "ranges": {}})
+                if path == "/api/pid":
+                    return self._send(200, server.controller.get_pid())
                 if path == "/api/ota_info":
                     return self._send(200, {
                         "targets": [
@@ -380,6 +384,10 @@ class HMIServer:
                 if path == "/api/crosshair":
                     ctrl.set_crosshair(body)
                     return self._send(200, {"ok": True, "crosshair": ctrl.crosshair})
+                if path == "/api/pid":
+                    if body.get("reset"):
+                        return self._send(200, {"ok": True, "pid": ctrl.reset_pid()})
+                    return self._send(200, {"ok": True, "pid": ctrl.set_pid(body)})
                 if path == "/api/stream_pause":
                     paused = bool(body.get("paused", True))
                     duration = body.get("duration")

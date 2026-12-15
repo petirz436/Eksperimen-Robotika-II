@@ -226,9 +226,10 @@
         <button id="btnGripOpen">Buka <kbd>K</kbd></button>
       </div>
       <div class="row">
-        <button id="btnLiftUp" class="blue">Lift naik <kbd>U</kbd></button>
-        <button id="btnLiftDown">Lift turun <kbd>I</kbd></button>
+        <button id="btnLiftUp" class="blue" data-key="KeyU">Lift naik <kbd>U</kbd></button>
+        <button id="btnLiftDown" data-key="KeyI">Lift turun <kbd>I</kbd></button>
       </div>
+      <div class="hint">Kamera (Q/E) &amp; Lift stepper (U/I): putar terus selama tombol ditahan, berhenti saat dilepas.</div>
     </section>
 
     <section class="card">
@@ -271,6 +272,19 @@
       <div class="hint">Tuner threshold warna arena secara real-time tanpa restart program.</div>
     </section>
 
+    <section class="card" id="cardPid">
+      <h2>PID Tuner (Tracking AUTO)</h2>
+      <div class="row">
+        <span style="font-size:11px;color:var(--muted);flex:1">Tuning real-time kemudi &amp; auto-tilt</span>
+        <button id="btnPidReset" style="flex:0" title="Reset default PID">Reset</button>
+      </div>
+      <label class="ctl">Kp Belok <input id="pidKp" type="range" min="0" max="6" step="0.05"><output id="oPidKp"></output></label>
+      <label class="ctl">Ki Belok <input id="pidKi" type="range" min="0" max="2" step="0.02"><output id="oPidKi"></output></label>
+      <label class="ctl">Kd Belok <input id="pidKd" type="range" min="0" max="2" step="0.02"><output id="oPidKd"></output></label>
+      <label class="ctl">Tilt Kp <input id="pidCamKp" type="range" min="0" max="60" step="1"><output id="oPidCamKp"></output></label>
+      <div class="hint">Mulai dari Ki=0, Kd=0 lalu naikkan Kp hingga responsif, tambah Kd untuk redam goyang, dan Ki kecil bila belok kurang pas ke tengah.</div>
+    </section>
+
     <section class="card">
       <h2>Developer &amp; Servis (OTA Update)</h2>
       <div style="margin-bottom:8px">
@@ -303,14 +317,16 @@
 <div id="legend" role="dialog" aria-label="Legenda tombol">
   <div class="box">
     <h2 style="margin:0 0 6px">Legenda Tombol</h2>
-    <h3>Gerak (tahan)</h3>
+    <h3>Gerak &amp; Aktuator (tahan)</h3>
     <table>
       <tr><td><kbd>W</kbd> / <kbd>↑</kbd></td><td>Maju</td></tr>
       <tr><td><kbd>S</kbd> / <kbd>↓</kbd></td><td>Mundur</td></tr>
       <tr><td><kbd>A</kbd> / <kbd>←</kbd></td><td>Belok kiri (putar di tempat)</td></tr>
       <tr><td><kbd>D</kbd> / <kbd>→</kbd></td><td>Belok kanan (putar di tempat)</td></tr>
       <tr><td><kbd>W</kbd>+<kbd>A</kbd> dst.</td><td>Maju sambil belok (busur)</td></tr>
-      <tr><td>Lepas semua tombol</td><td>Robot berhenti</td></tr>
+      <tr><td><kbd>Q</kbd> / <kbd>E</kbd></td><td>Kamera atas / bawah</td></tr>
+      <tr><td><kbd>U</kbd> / <kbd>I</kbd></td><td>Lift stepper naik / turun (lepas = berhenti)</td></tr>
+      <tr><td>Lepas semua tombol</td><td>Robot &amp; lift berhenti</td></tr>
     </table>
     <h3>Aksi (sekali tekan)</h3>
     <table>
@@ -320,7 +336,6 @@
       <tr><td>Klik video</td><td>Lock target (CSRT) dan masuk AUTO</td></tr>
       <tr><td><kbd>R</kbd></td><td>Batalkan target</td></tr>
       <tr><td><kbd>J</kbd> / <kbd>K</kbd></td><td>Gripper jepit / buka</td></tr>
-      <tr><td><kbd>U</kbd> / <kbd>I</kbd></td><td>Lift naik / turun</td></tr>
       <tr><td><kbd>+</kbd> / <kbd>-</kbd> atau <kbd>]</kbd> / <kbd>[</kbd></td><td>Kecepatan naik / turun (20% - 150%)</td></tr>
       <tr><td><kbd>O</kbd></td><td>Toggle Rekam Video HUD &amp; Blackbox Telemetry (CSV)</td></tr>
       <tr><td><kbd>P</kbd></td><td>Toggle Audio Feedback (Suara radar &amp; alarm)</td></tr>
@@ -529,7 +544,7 @@ function pulseButton(id) {
 }
 
 // ------------------------------------------------------------ Keyboard
-const MOVE = new Set(["KeyW", "KeyA", "KeyS", "KeyD", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "KeyQ", "KeyE"]);
+const MOVE = new Set(["KeyW", "KeyA", "KeyS", "KeyD", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "KeyQ", "KeyE", "KeyU", "KeyI"]);
 const held = new Set();
 const padHeld = new Set();
 let lastKeysSent = "";
@@ -544,6 +559,8 @@ function sendKeys(force) {
   });
   $("btnCamUp").classList.toggle("held", codes.includes("KeyQ"));
   $("btnCamDn").classList.toggle("held", codes.includes("KeyE"));
+  $("btnLiftUp").classList.toggle("held", codes.includes("KeyU"));
+  $("btnLiftDown").classList.toggle("held", codes.includes("KeyI"));
 }
 setInterval(() => { if (held.size || padHeld.size) sendKeys(); }, 150);
 
@@ -560,7 +577,6 @@ const ACTIONS = {
   Digit4: () => { pulseButton("btnYellow"); action("color", "YELLOW"); }, Numpad4: () => { pulseButton("btnYellow"); action("color", "YELLOW"); },
   KeyR: () => { pulseButton("btnCancel"); action("cancel_target"); },
   KeyJ: () => { pulseButton("btnGripClose"); action("grip", "close"); }, KeyK: () => { pulseButton("btnGripOpen"); action("grip", "open"); },
-  KeyU: () => { pulseButton("btnLiftUp"); action("lift", "up"); }, KeyI: () => { pulseButton("btnLiftDown"); action("lift", "down"); },
   Equal: () => { pulseButton("btnSpdUp"); action("speed", 1); }, NumpadAdd: () => { pulseButton("btnSpdUp"); action("speed", 1); }, BracketRight: () => { pulseButton("btnSpdUp"); action("speed", 1); },
   Minus: () => { pulseButton("btnSpdDn"); action("speed", -1); }, NumpadSubtract: () => { pulseButton("btnSpdDn"); action("speed", -1); }, BracketLeft: () => { pulseButton("btnSpdDn"); action("speed", -1); },
   KeyC: () => { pulseButton("btnXhair"); action("crosshair_toggle"); },
@@ -617,8 +633,6 @@ $("btnSpdUp").onclick = () => { pulseButton("btnSpdUp"); action("speed", 1); };
 $("btnSpdDn").onclick = () => { pulseButton("btnSpdDn"); action("speed", -1); };
 $("btnGripClose").onclick = () => { pulseButton("btnGripClose"); action("grip", "close"); };
 $("btnGripOpen").onclick = () => { pulseButton("btnGripOpen"); action("grip", "open"); };
-$("btnLiftUp").onclick = () => { pulseButton("btnLiftUp"); action("lift", "up"); };
-$("btnLiftDown").onclick = () => { pulseButton("btnLiftDown"); action("lift", "down"); };
 $("btnXhair").onclick = () => { pulseButton("btnXhair"); action("crosshair_toggle"); };
 $("btnXhairReset").onclick = () => { pulseButton("btnXhairReset"); action("crosshair_reset"); };
 $("btnTheme").onclick = () => { pulseButton("btnTheme"); toggleTheme(); };
@@ -786,6 +800,51 @@ $("btnHsvReset").onclick = async () => {
 };
 loadHsvData();
 
+// ------------------------------------------------------------ PID Tuner Panel
+const PID_FIELDS = [
+  ["pidKp", "oPidKp", "kp", 2],
+  ["pidKi", "oPidKi", "ki", 2],
+  ["pidKd", "oPidKd", "kd", 2],
+  ["pidCamKp", "oPidCamKp", "cam_kp", 0],
+];
+
+function syncPidPanel(pid) {
+  if (!pid) return;
+  PID_FIELDS.forEach(([id, outId, key, dec]) => {
+    const el = $(id);
+    if (!el || pid[key] === undefined) return;
+    if (document.activeElement !== el) el.value = pid[key];
+    $(outId).textContent = Number(pid[key]).toFixed(dec);
+  });
+}
+
+async function loadPidData() {
+  try {
+    const res = await fetch("/api/pid");
+    if (!res.ok) return;
+    syncPidPanel(await res.json());
+  } catch (e) {}
+}
+
+function sendPidUpdate() {
+  const body = {};
+  PID_FIELDS.forEach(([id, outId, key, dec]) => {
+    const v = parseFloat($(id).value);
+    body[key] = v;
+    $(outId).textContent = v.toFixed(dec);
+  });
+  post("/api/pid", body);
+}
+
+PID_FIELDS.forEach(([id]) => $(id).addEventListener("input", sendPidUpdate));
+$("btnPidReset").onclick = async () => {
+  pulseButton("btnPidReset");
+  const res = await post("/api/pid", { reset: true });
+  if (res && res.pid) syncPidPanel(res.pid);
+  else loadPidData();
+};
+loadPidData();
+
 // ------------------------------------------------------------ Klik lock target
 function videoRect() {
   const W = hud.clientWidth, H = hud.clientHeight;
@@ -853,13 +912,18 @@ function updatePanel() {
   $("btnAuto").classList.toggle("on", s.mode === "AUTO");
   document.querySelectorAll("[data-color]").forEach((b) => b.classList.toggle("on", b.dataset.color === s.color));
   syncCrosshairPanel(s.crosshair);
+  syncPidPanel(s.pid);
+
+  const liftText = s.lift === 0 ? "STOP" : (s.lift <= 90 ? "NAIK ▲" : "TURUN ▼");
+  const pidT = s.pid_terms || [0, 0, 0, 0];
 
   $("telem").innerHTML = [
     ["Baterai", `${bV.toFixed(1)}V (${bPct}%)`],
     ["Lin (m/s)", s.lin.toFixed(2)], ["Ang (rad/s)", s.ang.toFixed(2)],
     ["Speed", Math.round(s.speed_scale * 100) + "%"], ["Warna", s.color],
-    ["Gripper", s.grip + "° " + (s.grip > 45 ? "JEPIT" : "BUKA")], ["Lift", s.lift + "° " + (s.lift > 45 ? "NAIK" : "TURUN")],
+    ["Gripper", s.grip + "° " + (s.grip > 45 ? "JEPIT" : "BUKA")], ["Lift", liftText],
     ["Kamera", (s.cam !== undefined ? s.cam : 90) + "°"],
+    ["PID (P/I/D)", `${pidT[0].toFixed(2)} / ${pidT[1].toFixed(2)} / ${pidT[2].toFixed(2)}`],
     ["Odom (X, Y)", `${(s.odom_x || 0).toFixed(2)}m, ${(s.odom_y || 0).toFixed(2)}m`],
     ["Heading (θ)", `${(s.odom_deg || 0).toFixed(1)}°`],
     ["Gerak Objek", s.obj_speed > 18 ? `${s.obj_speed.toFixed(0)} px/s [${s.obj_dir}]` : "DIAM"],
@@ -984,8 +1048,9 @@ function drawHUD() {
   label(s.link ? "LINK OK" : "NO SIGNAL", W - 10, 54, s.link ? "#4cd964" : "#ff5a5a", "right");
 
   // Info kiri bawah
+  const hudLift = s.lift === 0 ? "STOP" : (s.lift <= 90 ? "NAIK" : "TURUN");
   label("LIN " + s.lin.toFixed(2) + "  ANG " + s.ang.toFixed(2) + "  SPD " + Math.round(s.speed_scale * 100) + "%", 10, H - 50, "#fff");
-  label("GRIP " + (s.grip > 45 ? "JEPIT" : "BUKA") + "  LIFT " + (s.lift > 45 ? "NAIK" : "TURUN") + "  ERR " + s.err_x, 10, H - 28, "#fff");
+  label("GRIP " + (s.grip > 45 ? "JEPIT" : "BUKA") + "  LIFT " + hudLift + "  CAM " + (s.cam !== undefined ? s.cam : 90) + "°  ERR " + s.err_x, 10, H - 28, "#fff");
   label("H = legenda", W - 10, H - 28, "#bbb", "right");
 
   // Event singkat

@@ -440,11 +440,15 @@ void loop() {
     }
   }
 
-  // 3. Failsafe: jika tidak ada perintah valid > 500 ms -> motor berhenti
-  if (!motorsStopped && millis() - lastCmdMs > FAILSAFE_MS) {
+  // 3. Failsafe: jika tidak ada perintah valid > 500 ms -> motor & lift berhenti
+  if ((!motorsStopped || currentLift != 0) && millis() - lastCmdMs > FAILSAFE_MS) {
     applyMotorControl(0.0f, 0.0f);
+    if (currentLift != 0) {
+      currentLift = 0;
+      Serial2.printf("ACT:%d,%d,%d\n", currentCam, currentLift, currentGrip);
+    }
     motorsStopped = true;
-    Serial.println("[FAILSAFE] Tidak ada perintah > 500 ms -> motor STOP");
+    Serial.println("[FAILSAFE] Tidak ada perintah > 500 ms -> motor & lift STOP");
   }
 
   // 4. Kirim pembacaan tegangan baterai nirkabel (UDP) & kabel (Serial2) tiap 1 detik

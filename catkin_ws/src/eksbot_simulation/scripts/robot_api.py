@@ -41,8 +41,13 @@ MOVE_KEYS = {
     "KeyA": "right", "ArrowLeft": "right",  # Remap: Kiri (A) dibalik ke right agar motor fisik berbelok ke kiri
     "KeyD": "left", "ArrowRight": "left",   # Remap: Kanan (D) dibalik ke left agar motor fisik berbelok ke kanan
     "KeyQ": "cam_up", "KeyE": "cam_down",   # Tahan Q/E untuk naik/turun kamera perlahan
+    "KeyU": "lift_up", "KeyI": "lift_down", # Tahan U/I untuk putar stepper lift terus hingga tombol dilepas
 }
 CAM_TILT_DEG_PER_SEC = 45.0  # Kecepatan gerak sudut kamera saat tombol Q/E ditahan
+CAM_AUTO_MIN_DEG = 30.0      # Batas tunduk maksimal kamera saat AUTO tracking (derajat)
+CAM_AUTO_MAX_DEG = 90.0      # Batas netral/atas kamera saat AUTO tracking (derajat)
+CAM_AUTO_DEADZONE_Y = 0.06   # Deadzone vertikal ternormalisasi agar kamera tidak jitter
+CAM_AUTO_MAX_DPS = 24.0      # Batas kecepatan auto-tilt kamera (derajat/detik) agar mulus
 
 KEY_TIMEOUT = 0.8         # detik: tombol "ditahan" dianggap lepas jika heartbeat berhenti
 MAX_LINEAR = 2.0         # m/s, sama dengan MAX_SPEED di firmware kontrol
@@ -53,10 +58,18 @@ GRIP_AREA_REF = 12000     # luas bbox (QVGA) saat target dianggap sudah dalam ja
 
 PICKUP_STEPS = [          # (aksi, jeda setelah aksi dalam detik)
     ("stop", 0.2),
-    ("lift_down", 0.4),
     ("grip_close", 0.6),
-    ("lift_up", 0.5),
+    ("lift_up", 2.0),     # Putar stepper naik selama 2.0 detik lalu stop
+    ("lift_stop", 0.1),
 ]
+
+PID_DEFAULT = {
+    "kp": 2.20,           # Proportional gain belok tracking (rad/s per unit norm_x)
+    "ki": 0.10,           # Integral gain untuk hilangkan steady-state offset
+    "kd": 0.25,           # Derivative gain untuk redam osilasi saat belok cepat
+    "i_max": 0.50,        # Batas anti-windup suku integral (rad/s)
+    "cam_kp": 28.0,       # Kecepatan respon auto-tilt kamera (deg/s per unit norm_y)
+}
 
 CROSSHAIR_DEFAULT = {
     "visible": True,
@@ -237,9 +250,15 @@ class RobotAPI:
         self.move(self.current_linear_x, self.current_angular_z)
 
     def set_lift(self, angle_or_state):
-        """Mengatur posisi servo lift (Naik/Turun)."""
+        """Mengatur arah putar stepper lift kontinu: STOP (0), UP (90), DOWN (180)."""
         if isinstance(angle_or_state, str):
-            angle = 90 if angle_or_state.upper() in ["UP", "NAIK"] else 0
+            s = angle_or_state.strip().upper()
+            if s in ["UP", "NAIK"]:
+                angle = 90
+            elif s in ["DOWN", "TURUN"]:
+                angle = 180
+            else:
+                angle = 0
         else:
             angle = int(angle_or_state)
 
@@ -300,11 +319,13 @@ class Controller:
         self.phase = "IDLE"                   # IDLE | FOLLOWING | INTAKE | PICKUP | SEARCHING
         self.speed_scale = 1.0
         self.crosshair = dict(CROSSHAIR_DEFAULT)
+        self.pid = dict(PID_DEFAULT)
 
         self._held = set()
         self._held_ts = 0.0
         self._cam_f = float(getattr(self.robot, "current_camera", 90))
         self._cam_ts = time.time()
+        self._auto_cam_ts = time.time()
         self._pending_lock = None             # (nx, ny) ternormalisasi 0..1
         self._pickup_idx = -1
         self._pickup_next = 0.0
@@ -320,6 +341,13 @@ class Controller:
         self._last_seen_norm_x = 0.0
         self._search_until = 0.0
 
+        # State PID tracking (reset otomatis saat target baru / lepas / ganti mode)
+        self._pid_integral = 0.0
+        self._pid_prev_err = None
+        self._pid_d_filt = 0.0
+        self._pid_last_ts = time.time()
+        self._pid_terms = (0.0, 0.0, 0.0, 0.0)  # (P, I, D, out)
+
         self._load_settings()
 
     # ------------------------------------------------------------------
@@ -330,6 +358,7 @@ class Controller:
             with open(self.settings_path) as f:
                 data = json.load(f)
             self.set_crosshair(data.get("crosshair", {}), save=False)
+            self.set_pid(data.get("pid", {}), save=False)
             self.speed_scale = _clamp(float(data.get("speed_scale", 1.0)), 0.3, 1.5)
         except Exception:
             pass
@@ -338,9 +367,51 @@ class Controller:
         try:
             os.makedirs(os.path.dirname(self.settings_path), exist_ok=True)
             with open(self.settings_path, "w") as f:
-                json.dump({"crosshair": self.crosshair, "speed_scale": self.speed_scale}, f, indent=2)
+                json.dump({
+                    "crosshair": self.crosshair,
+                    "speed_scale": self.speed_scale,
+                    "pid": self.pid,
+                }, f, indent=2)
         except Exception:
             pass
+
+    def _reset_pid_state(self):
+        self._pid_integral = 0.0
+        self._pid_prev_err = None
+        self._pid_d_filt = 0.0
+        self._pid_last_ts = time.time()
+        self._pid_terms = (0.0, 0.0, 0.0, 0.0)
+
+    def get_pid(self):
+        with self._lock:
+            return dict(self.pid)
+
+    def set_pid(self, data, save=True):
+        with self._lock:
+            limits = {
+                "kp": (0.0, 10.0),
+                "ki": (0.0, 5.0),
+                "kd": (0.0, 5.0),
+                "i_max": (0.0, 2.0),
+                "cam_kp": (0.0, 90.0),
+            }
+            for key, (lo, hi) in limits.items():
+                if key in data:
+                    try:
+                        self.pid[key] = round(_clamp(float(data[key]), lo, hi), 3)
+                    except (TypeError, ValueError):
+                        pass
+            if save:
+                self._save_settings()
+            return dict(self.pid)
+
+    def reset_pid(self):
+        with self._lock:
+            self.pid = dict(PID_DEFAULT)
+            self._reset_pid_state()
+            self._save_settings()
+            self._event("PID direset ke default")
+            return dict(self.pid)
 
     # ------------------------------------------------------------------
     # Input: keyboard & aksi
@@ -352,6 +423,7 @@ class Controller:
             self._held_ts = time.time()
             if (self._held & {"fwd", "back", "left", "right"}) and self.mode == "AUTO":
                 self._set_mode("MANUAL", "Override manual")
+            self._sync_held_lift(send_now=True)
 
     def press_gui(self, direction):
         """Untuk jendela OpenCV GUI."""
@@ -387,7 +459,13 @@ class Controller:
             elif name == "grip":
                 self.robot.set_gripper("CLOSE" if str(value).lower() in ("close", "1", "true") else "OPEN")
             elif name == "lift":
-                self.robot.set_lift("UP" if str(value).lower() in ("up", "1", "true") else "DOWN")
+                val = str(value).lower()
+                if val in ("up", "naik", "90", "1"):
+                    self.robot.set_lift("UP")
+                elif val in ("down", "turun", "180", "2"):
+                    self.robot.set_lift("DOWN")
+                else:
+                    self.robot.set_lift("STOP")
             elif name == "cam":
                 self.robot.set_camera(int(value))
                 self._cam_f = float(self.robot.current_camera)
@@ -419,24 +497,30 @@ class Controller:
             return True
 
     def estop(self):
-        """Henti darurat: stop motor, batalkan semua, kembali ke MANUAL."""
+        """Henti darurat: stop motor, hentikan lift, batalkan semua, kembali ke MANUAL."""
         self._held = set()
         self._cancel_pickup()
+        self._reset_pid_state()
         if self.vision:
             self.vision.reset_tracker()
         self._pending_lock = None
         self.mode = "MANUAL"
         self.phase = "IDLE"
         self._cmd = (0.0, 0.0)
+        self.robot.current_lift = 0
         self.robot.stop()
         self._event("E-STOP")
 
     def cancel_target(self):
         self._cancel_pickup()
+        self._reset_pid_state()
         if self.vision:
             self.vision.reset_tracker()
         self._pending_lock = None
         self._cmd = (0.0, 0.0)
+        self.robot.current_lift = 0
+        self.robot.current_camera = int(CAM_AUTO_MAX_DEG)
+        self._cam_f = float(CAM_AUTO_MAX_DEG)
         self.robot.stop()
         self.phase = "IDLE" if self.mode == "MANUAL" else "FOLLOWING"
         self._event("Target dibatalkan")
@@ -477,6 +561,8 @@ class Controller:
             return
         self.mode = mode
         self._cancel_pickup()
+        self._reset_pid_state()
+        self._auto_cam_ts = time.time()
         self.robot.stop()
         self._cmd = (0.0, 0.0)
         self.phase = "FOLLOWING" if mode == "AUTO" else "IDLE"
@@ -484,7 +570,25 @@ class Controller:
         print(f"[MODE SWITCH] Mode berganti ke: {'MANUAL WSAD' if mode == 'MANUAL' else 'AUTO VISION NAVIGASI'}")
 
     def _cancel_pickup(self):
+        if self._pickup_idx >= 0:
+            self.robot.set_lift("STOP")
         self._pickup_idx = -1
+
+    def _sync_held_lift(self, send_now=False):
+        """Sinkronkan arah putar stepper lift dari tombol U/I yang sedang ditahan."""
+        if self.phase == "PICKUP":
+            return
+        if self._held and time.time() - self._held_ts > KEY_TIMEOUT:
+            self._held = set()
+        lift_dir = ("lift_up" in self._held) - ("lift_down" in self._held)
+        desired = 90 if lift_dir > 0 else (180 if lift_dir < 0 else 0)
+        if self.robot.current_lift != desired:
+            if send_now:
+                self.robot.set_lift(desired)
+            else:
+                self.robot.current_lift = desired
+                if self.robot.use_ros and self.robot.lift_pub is not None:
+                    self.robot.lift_pub.publish(Int32(data=desired))
 
     def _aim(self, frame_w, frame_h):
         return (frame_w // 2 + self.crosshair["dx"], frame_h // 2 + self.crosshair["dy"])
@@ -513,6 +617,10 @@ class Controller:
                 if self.vision:
                     self.vision.reset_tracker()
                 self._pickup_idx = -1
+                self.robot.set_lift("STOP")
+                self.robot.set_camera(int(CAM_AUTO_MAX_DEG))
+                self._cam_f = float(CAM_AUTO_MAX_DEG)
+                self._reset_pid_state()
                 self.phase = "FOLLOWING"
                 self._event("Pickup selesai")
                 return 0.0, 0.0
@@ -525,8 +633,66 @@ class Controller:
                 self.robot.set_gripper("CLOSE")
             elif action == "lift_up":
                 self.robot.set_lift("UP")
+            elif action == "lift_stop":
+                self.robot.set_lift("STOP")
             self._pickup_next = now + delay
         return 0.0, 0.0
+
+    def _compute_pid_angular(self, err, now, max_out, scale=1.0):
+        """Hitung kecepatan belok (rad/s) berbasis PID dengan anti-windup dan filter D."""
+        dt = _clamp(now - self._pid_last_ts, 0.005, 0.2)
+        self._pid_last_ts = now
+
+        kp = float(self.pid["kp"]) * scale
+        ki = float(self.pid["ki"]) * scale
+        kd = float(self.pid["kd"]) * scale
+        i_max = float(self.pid["i_max"])
+
+        p_term = kp * err
+
+        if ki > 0.0 and i_max > 0.0:
+            if abs(err) > 1e-6:
+                max_int = i_max / ki
+                self._pid_integral = _clamp(self._pid_integral + err * dt, -max_int, max_int)
+            else:
+                self._pid_integral *= 0.95
+        else:
+            self._pid_integral = 0.0
+        i_term = ki * self._pid_integral
+
+        if self._pid_prev_err is None:
+            d_raw = 0.0
+        else:
+            d_raw = (err - self._pid_prev_err) / dt
+        self._pid_prev_err = err
+        self._pid_d_filt = 0.35 * d_raw + 0.65 * self._pid_d_filt
+        d_term = kd * self._pid_d_filt
+
+        out = float(np.clip(p_term + i_term + d_term, -max_out, max_out))
+        self._pid_terms = (round(p_term, 3), round(i_term, 3), round(d_term, 3), round(out, 3))
+        return out
+
+    def _update_auto_camera(self, v, now):
+        """Turunkan kamera secara mulus mengikuti objek yang tenggelam hingga 30 derajat."""
+        dt = min(max(now - self._auto_cam_ts, 0.0), 0.15)
+        self._auto_cam_ts = now
+        if not v.get("tracking") or dt <= 0.0:
+            return
+
+        frame_h = float(v.get("frame_h", 240) or 240)
+        error_y = float(v.get("error_y", 0.0))
+        norm_y = float(np.clip(error_y / (frame_h / 2.0), -1.0, 1.0))
+        cam_kp = float(self.pid.get("cam_kp", PID_DEFAULT["cam_kp"]))
+
+        if norm_y > CAM_AUTO_DEADZONE_Y:
+            rate = min(CAM_AUTO_MAX_DPS, cam_kp * (norm_y - CAM_AUTO_DEADZONE_Y))
+            self._cam_f = max(CAM_AUTO_MIN_DEG, self._cam_f - rate * dt)
+        elif norm_y < -0.35:
+            # Histeresis lebar: naik pelan hanya jika objek sangat tinggi ke tepi atas frame
+            rate = min(CAM_AUTO_MAX_DPS * 0.5, cam_kp * 0.5 * (-0.35 - norm_y))
+            self._cam_f = min(CAM_AUTO_MAX_DEG, self._cam_f + rate * dt)
+
+        self.robot.current_camera = int(round(_clamp(self._cam_f, 0.0, 180.0)))
 
     def _auto_command(self, v, now):
         if self.phase == "PICKUP" and self._pickup_idx >= -1:
@@ -544,6 +710,9 @@ class Controller:
             y_bottom = by + bh
             y_top = by
 
+            # Auto-tilt kamera mulus turun mengikuti objek yang tenggelam hingga 30°
+            self._update_auto_camera(v, now)
+
             # LEAD-PURSUIT: Hitung prediksi posisi masa depan (antisipasi gerakan target)
             lead_time = 0.20 # detik antisipasi
             pred_offset_x = (vel_x * lead_time) / (frame_w / 2.0)
@@ -556,6 +725,8 @@ class Controller:
         else:
             # 2. JIKA TARGET HILANG / TERGELINCIR DARI FRAME:
             # Cek fail-safe jika target baru saja tenggelam masuk ke blind-spot jepitan
+            self._reset_pid_state()
+            self._auto_cam_ts = now
             last_cy = getattr(self, "_last_seen_cy", 0)
             if getattr(self, "phase", "") in ("INTAKE", "FOLLOWING", "DRIVING") and last_cy > (v.get("frame_h", 240) * 0.72):
                 self._event("Target tenggelam ke gripper -> pickup")
@@ -587,44 +758,36 @@ class Controller:
         if in_lower_half and sinking_at_bottom:
             self._event("Target tercapai -> pickup")
             print("[AUTO-GRIP] Target tenggelam di depan gripper! Eksekusi jepit dan angkat...")
+            self._reset_pid_state()
             self.phase = "PICKUP"
             self._pickup_idx = -1
             self._pickup_next = now
             return 0.0, 0.0
 
         # ==============================================================
-        # CONTINUOUS ARC STEERING (SMOOTH COUPLED CONTROL)
-        # Menghapus sistem kaku "align dulu baru maju" yang menyebabkan motor stall/kekunci.
-        # Linear speed (v) dan Angular speed (w) bekerja simultan membentuk lintasan kurva
-        # mulus (seperti visual servoing / pursuit target secara realtime).
+        # CONTINUOUS ARC STEERING + PID TRACKING
         # ==============================================================
 
         if in_lower_half:
             # FASE INTAKE: Target sudah sangat dekat di depan sela capit
             self.phase = "INTAKE"
             lin = float(0.14 * self.speed_scale)
-            ang = float(np.clip(1.2 * norm_x_lead, -1.2, 1.2))
+            ang = self._compute_pid_angular(norm_x_lead, now, max_out=1.2, scale=0.65)
             return lin, ang
 
         # FASE FOLLOWING (Pursuit Kontinu - Melacak & Mengejar Realtime):
         self.phase = "FOLLOWING"
 
         # 1. Base Linear Speed berdasarkan perkiraan jarak (posisi Y target di frame):
-        #    Target jauh (atas frame) -> melaju lebih kencang
-        #    Target mendekat (bawah frame) -> melambat proporsional
         dist_ratio = max(0.0, float(frame_h - target_cy) / float(frame_h))
         v_base = 0.14 + (0.22 * dist_ratio)
 
         # 2. Curvature Modulation:
-        #    Jika sudut target melenceng ke samping, kecepatan maju diturunkan secara halus
-        #    agar radius belokan lebih rapat, TETAPI TIDAK PERNAH NOL (minimal 0.10 m/s).
-        #    Roda yang terus berputar (rolling) menjaga torsi motor tetap optimal tanpa stall!
         steer_factor = max(0.40, 1.0 - 0.60 * abs(norm_x_lead))
         lin = float(np.clip(v_base * steer_factor, 0.10, MAX_LINEAR)) * self.speed_scale
 
-        # 3. Angular Speed:
-        #    Respon kemudi proporsional langsung terhadap deviasi horizontal (norm_x_lead)
-        ang = float(np.clip(2.2 * norm_x_lead, -2.0, 2.0))
+        # 3. Angular Speed dengan PID Tracking (dapat di-tuning real-time di HMI):
+        ang = self._compute_pid_angular(norm_x_lead, now, max_out=2.0, scale=1.0)
 
         return lin, ang
 
@@ -644,6 +807,8 @@ class Controller:
                 if self.vision and self.vision.lock_at_point(frame, int(nx * w), int(ny * h)):
                     self._held = set()
                     self._cancel_pickup()
+                    self._reset_pid_state()
+                    self._auto_cam_ts = now
                     if self.mode != "AUTO":
                         self.mode = "AUTO"
                     self.phase = "FOLLOWING"
@@ -660,6 +825,7 @@ class Controller:
 
             if v.get("lost"):
                 self._event("TARGET LOST - SEARCHING")
+                self._reset_pid_state()
                 # Berikan jendela waktu 1.5 detik untuk memutar badan ke arah terakhir target
                 if self.mode == "AUTO":
                     self._search_until = now + 1.5
@@ -668,6 +834,8 @@ class Controller:
 
                 if self.phase != "PICKUP":
                     self.phase = "SEARCHING" if self.mode == "AUTO" else "IDLE"
+
+            self._sync_held_lift(send_now=False)
 
             if self.mode == "MANUAL":
                 lin, ang = self._manual_command(now)
@@ -688,6 +856,7 @@ class Controller:
     def idle(self):
         """Dipanggil saat TIDAK ada frame baru: MANUAL tetap bisa jalan, AUTO berhenti aman."""
         with self._lock:
+            self._sync_held_lift(send_now=False)
             if self.mode == "MANUAL":
                 lin, ang = self._manual_command(time.time())
                 self._cmd = (lin, ang)
@@ -696,8 +865,10 @@ class Controller:
             self._cmd = (0.0, 0.0)
             self._held = set()
             self._cancel_pickup()
+            self._reset_pid_state()
             if self.phase == "PICKUP":
                 self.phase = "FOLLOWING"
+            self.robot.current_lift = 0
             self.robot.stop()
 
     # ------------------------------------------------------------------
@@ -746,5 +917,7 @@ class Controller:
                 "obj_dir": str(v.get("move_dir", "STILL")),
                 "pred_target": list(v.get("pred_target", [0, 0])),
                 "crosshair": dict(self.crosshair),
+                "pid": dict(self.pid),
+                "pid_terms": list(self._pid_terms),
                 "events": [{"t": round(now - t, 1), "text": s} for t, s in self._events if now - t < 4.0],
             }
