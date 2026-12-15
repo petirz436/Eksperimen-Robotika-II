@@ -9,17 +9,16 @@
  * - Common GND: Pastikan GND Arduino Nano dan GND ESP32 terhubung bersama!
  *
  * Aktuator yang Dikendalikan:
- * 1. SERVO KAMERA (SG90)      : Pin D2       (Sudut: 0 - 180°, Default: 90°)
- * 2. LIFTER STEPPER (28BYJ-48): Pin D7, D8, D9, D10 -> ULN2003 IN1..IN4
- *    (Mode kontinu: lift=0 STOP, lift=1..90 NAIK terus, lift=91..180 TURUN
- * terus)
- * 3. SERVO GRIPPER KIRI/KANAN : Pin D3, D4   (Sudut: 0 - 180°, Default: 0°
- * Buka)
+ * 1. SERVO KAMERA (SG90)      : Pin D2 (Sudut: 0 - 180°, Default: 90° Netral)
+ * 2. LIFTER STEPPER (NEMA 17) : Pin D10 (EN), D8 (DIR), D9 (STEP) -> DRV8825
+ *    - Mode Hybrid: 180=Jog Naik, 179=Jog Turun, 91=Stop/Hold, 0..90=Mode Posisi
+ * 3. SERVO GRIPPER KIRI/KANAN : Pin D3, D4 (Sudut: 0 - 180°, Default: 0° Buka)
  *
  * Format Protokol Serial:
  * "ACT:<cam>,<lift>,<grip>\n"
- * Contoh: "ACT:90,0,0\n"     -> Kamera 90°, Lift Turun 0°, Gripper Buka 0°
- * Contoh: "ACT:90,90,90\n"   -> Kamera 90°, Lift Naik 90°, Gripper Jepit 90°
+ * Contoh: "ACT:90,91,0\n"    -> Kamera 90°, Lift Stop/Hold, Gripper Buka 0°
+ * Contoh: "ACT:90,180,0\n"   -> Kamera 90°, Lift Jog Naik terus, Gripper Buka
+ * Contoh: "ACT:90,90,90\n"   -> Kamera 90°, Lift Posisi Atas, Gripper Jepit 90°
  * Mendukung juga perintah "PING\n" -> Dibalas "PONG\n"
  */
 
@@ -37,39 +36,37 @@
 // 1 = arah kanan dibalik (180 - grip) agar menjepit simetris, 0 = searah
 #define GRIP_R_INVERT 1
 
-#define STEPPER_IN1_PIN 7
-#define STEPPER_IN2_PIN 8
-#define STEPPER_IN3_PIN 9
-#define STEPPER_IN4_PIN 10
-// Interval antar half-step (microseconds; makin kecil = makin cepat)
-#define STEPPER_STEP_US 3000UL
-// 0 = matikan koil saat diam (dingin & hemat baterai), 1 = tahan posisi
-#define STEPPER_HOLD_COIL 0
+// Pin Driver Stepper DRV8825 (NEMA 17)
+// Pin Enable DRV8825 (Active LOW: LOW = aktif, HIGH = mati)
+#define STEPPER_EN_PIN 10
+// Pin Arah DRV8825 (DIR)
+#define STEPPER_DIR_PIN 8
+// Pin Pulsa Langkah DRV8825 (STEP)
+#define STEPPER_STEP_PIN 9
+// NEMA 17 full-step = 200 step/putaran (untuk mode posisi AUTO)
+#define STEPPER_MAX_STEPS 200L
+// Interval antar step (6000 us = halus & torsi kuat)
+#define STEPPER_STEP_US 6000UL
+// 1 = tahan posisi agar lift tidak melorot, 0 = matikan koil saat diam
+#define STEPPER_HOLD_COIL 1
 
-const uint8_t HALF_STEP_SEQ[8][4] = {{1, 0, 0, 0}, {1, 1, 0, 0}, {0, 1, 0, 0},
-                                     {0, 1, 1, 0}, {0, 0, 1, 0}, {0, 0, 1, 1},
-                                     {0, 0, 0, 1}, {1, 0, 0, 1}};
+// Kode khusus mode Jog Kontinu (rentang 0..180 agar kompatibel dengan ESP32)
+#define LIFT_JOG_UP_CODE 180
+#define LIFT_JOG_DOWN_CODE 179
+#define LIFT_JOG_STOP_CODE 91
+#define JOG_TIMEOUT_MS 450UL
 
-// Mode kontinu tanpa batas putaran: 0 = diam, +1 = naik terus, -1 = turun terus
-int8_t liftDir = 0;
-uint8_t stepPhase = 0;
+long targetStepperPos = 0;
+long currentStepperPos = 0;
 unsigned long lastStepUs = 0;
+unsigned long lastJogMs = 0;
+int8_t jogDir = 0; // +1 = naik terus, -1 = turun terus, 0 = mode posisi
 bool coilsActive = false;
 
-void setStepperCoils(uint8_t phase) {
-  digitalWrite(STEPPER_IN1_PIN, HALF_STEP_SEQ[phase][0]);
-  digitalWrite(STEPPER_IN2_PIN, HALF_STEP_SEQ[phase][1]);
-  digitalWrite(STEPPER_IN3_PIN, HALF_STEP_SEQ[phase][2]);
-  digitalWrite(STEPPER_IN4_PIN, HALF_STEP_SEQ[phase][3]);
-  coilsActive = true;
-}
-
-void releaseStepperCoils() {
-  digitalWrite(STEPPER_IN1_PIN, LOW);
-  digitalWrite(STEPPER_IN2_PIN, LOW);
-  digitalWrite(STEPPER_IN3_PIN, LOW);
-  digitalWrite(STEPPER_IN4_PIN, LOW);
-  coilsActive = false;
+void setStepperEnable(bool enable) {
+  // DRV8825 menggunakan logika Active LOW pada pin EN
+  digitalWrite(STEPPER_EN_PIN, enable ? LOW : HIGH);
+  coilsActive = enable;
 }
 
 // ======================================================================
@@ -79,10 +76,10 @@ Servo servoCam;
 Servo servoGripL;
 Servo servoGripR;
 
-int currentCamAngle = 90; // Posisi aktual servo kamera
-int targetCamAngle = 90;  // Target posisi servo kamera (untuk smooth ramp)
-int currentLiftAngle = 0; // 0 = diam, 1..90 = naik terus, 91..180 = turun terus
-int currentGripAngle = 0; // Default posisi terbuka
+int currentCamAngle = 90;                   // Posisi aktual servo kamera
+int targetCamAngle = 90;                    // Target posisi servo kamera
+int currentLiftAngle = LIFT_JOG_STOP_CODE;  // Default stop/hold di posisi awal
+int currentGripAngle = 0;                   // Default posisi terbuka
 
 char rxBuffer[64];
 uint8_t rxIndex = 0;
@@ -100,14 +97,20 @@ void applyActuators(int cam, int lift, int grip) {
 
   // 1. Servo Kamera digerakkan bertahap (smooth ramp) di loop()
 
-  // 2. Lifter Stepper 28BYJ-48 mode kontinu tanpa batas putaran:
-  //    0 = berhenti, 1..90 = putar naik terus, 91..180 = putar turun terus
-  if (currentLiftAngle == 0) {
-    liftDir = 0;
-  } else if (currentLiftAngle <= 90) {
-    liftDir = 1;
+  // 2. Eksekusi Lifter Stepper NEMA 17 + DRV8825 (Mode Hybrid)
+  if (currentLiftAngle == LIFT_JOG_UP_CODE) {
+    jogDir = 1;
+    lastJogMs = millis();
+  } else if (currentLiftAngle == LIFT_JOG_DOWN_CODE) {
+    jogDir = -1;
+    lastJogMs = millis();
+  } else if (currentLiftAngle == LIFT_JOG_STOP_CODE) {
+    jogDir = 0;
+    targetStepperPos = currentStepperPos;
   } else {
-    liftDir = -1;
+    // Mode posisi standar (0 = bawah, 90 = atas dari AUTO PICKUP)
+    jogDir = 0;
+    targetStepperPos = map(currentLiftAngle, 0, 180, 0, STEPPER_MAX_STEPS);
   }
 
   // 3. Eksekusi Gripper Kiri & Kanan (gerak menjepit simetris)
@@ -144,13 +147,14 @@ void setup() {
   // Hardware Serial ke ESP32 @ 115200 baud
   Serial.begin(115200);
 
-  // Pasang Servo & Pin Stepper
+  // Pasang Servo & Pin Stepper DRV8825
   servoCam.attach(SERVO_CAM_PIN);
-  pinMode(STEPPER_IN1_PIN, OUTPUT);
-  pinMode(STEPPER_IN2_PIN, OUTPUT);
-  pinMode(STEPPER_IN3_PIN, OUTPUT);
-  pinMode(STEPPER_IN4_PIN, OUTPUT);
-  releaseStepperCoils();
+  pinMode(STEPPER_EN_PIN, OUTPUT);
+  pinMode(STEPPER_DIR_PIN, OUTPUT);
+  pinMode(STEPPER_STEP_PIN, OUTPUT);
+  digitalWrite(STEPPER_STEP_PIN, LOW);
+  digitalWrite(STEPPER_DIR_PIN, LOW);
+  setStepperEnable(STEPPER_HOLD_COIL != 0);
   servoGripL.attach(SERVO_GRIP_L_PIN);
   servoGripR.attach(SERVO_GRIP_R_PIN);
 
@@ -192,20 +196,44 @@ void loop() {
     }
   }
 
-  // 3. Penggerak stepper 28BYJ-48 kontinu tanpa batas putaran (berbasis
-  // micros())
-  if (liftDir != 0) {
+  // 3. Penggerak stepper NEMA 17 + DRV8825 (non-blocking berbasis micros())
+  if (jogDir != 0 && (millis() - lastJogMs > JOG_TIMEOUT_MS)) {
+    jogDir = 0;
+    targetStepperPos = currentStepperPos;
+  }
+
+  bool shouldStep = false;
+  bool dirUp = false;
+  if (jogDir != 0) {
+    shouldStep = true;
+    dirUp = (jogDir > 0);
+  } else if (currentStepperPos != targetStepperPos) {
+    shouldStep = true;
+    dirUp = (currentStepperPos < targetStepperPos);
+  }
+
+  if (shouldStep) {
+    if (!coilsActive) {
+      setStepperEnable(true);
+    }
     unsigned long nowUs = micros();
     if (nowUs - lastStepUs >= STEPPER_STEP_US) {
       lastStepUs = nowUs;
-      if (liftDir > 0) {
-        stepPhase = (stepPhase + 1) & 0x07;
-      } else {
-        stepPhase = (stepPhase + 7) & 0x07;
+      // Balik HIGH/LOW jika arah naik-turun terbalik
+      digitalWrite(STEPPER_DIR_PIN, dirUp ? HIGH : LOW);
+      delayMicroseconds(2);
+
+      // DRV8825 butuh lebar pulsa HIGH minimal ~1.9 us
+      digitalWrite(STEPPER_STEP_PIN, HIGH);
+      delayMicroseconds(3);
+      digitalWrite(STEPPER_STEP_PIN, LOW);
+
+      currentStepperPos += dirUp ? 1 : -1;
+      if (jogDir != 0) {
+        targetStepperPos = currentStepperPos;
       }
-      setStepperCoils(stepPhase);
     }
   } else if (!STEPPER_HOLD_COIL && coilsActive) {
-    releaseStepperCoils();
+    setStepperEnable(false);
   }
 }

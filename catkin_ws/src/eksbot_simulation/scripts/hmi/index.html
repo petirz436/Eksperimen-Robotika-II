@@ -229,7 +229,7 @@
         <button id="btnLiftUp" class="blue" data-key="KeyU">Lift naik <kbd>U</kbd></button>
         <button id="btnLiftDown" data-key="KeyI">Lift turun <kbd>I</kbd></button>
       </div>
-      <div class="hint">Kamera (Q/E) &amp; Lift stepper (U/I): putar terus selama tombol ditahan, berhenti saat dilepas.</div>
+      <div class="hint">Kamera (Q/E) &amp; Lift NEMA 17 (U/I): tahan = jog kontinu (lepas = stop/hold); AUTO PICKUP = mode posisi.</div>
     </section>
 
     <section class="card">
@@ -914,7 +914,10 @@ function updatePanel() {
   syncCrosshairPanel(s.crosshair);
   syncPidPanel(s.pid);
 
-  const liftText = s.lift === 0 ? "STOP" : (s.lift <= 90 ? "NAIK ▲" : "TURUN ▼");
+  const liftText = s.lift === 180 ? "JOG NAIK ▲"
+    : s.lift === 179 ? "JOG TURUN ▼"
+    : s.lift === 91 ? "HOLD / STOP"
+    : (s.lift > 45 ? `POS ATAS (${s.lift}°)` : `POS BAWAH (${s.lift}°)`);
   const pidT = s.pid_terms || [0, 0, 0, 0];
 
   $("telem").innerHTML = [
@@ -1048,7 +1051,10 @@ function drawHUD() {
   label(s.link ? "LINK OK" : "NO SIGNAL", W - 10, 54, s.link ? "#4cd964" : "#ff5a5a", "right");
 
   // Info kiri bawah
-  const hudLift = s.lift === 0 ? "STOP" : (s.lift <= 90 ? "NAIK" : "TURUN");
+  const hudLift = s.lift === 180 ? "JOG ▲"
+    : s.lift === 179 ? "JOG ▼"
+    : s.lift === 91 ? "HOLD"
+    : (s.lift > 45 ? "ATAS" : "BAWAH");
   label("LIN " + s.lin.toFixed(2) + "  ANG " + s.ang.toFixed(2) + "  SPD " + Math.round(s.speed_scale * 100) + "%", 10, H - 50, "#fff");
   label("GRIP " + (s.grip > 45 ? "JEPIT" : "BUKA") + "  LIFT " + hudLift + "  CAM " + (s.cam !== undefined ? s.cam : 90) + "°  ERR " + s.err_x, 10, H - 28, "#fff");
   label("H = legenda", W - 10, H - 28, "#bbb", "right");

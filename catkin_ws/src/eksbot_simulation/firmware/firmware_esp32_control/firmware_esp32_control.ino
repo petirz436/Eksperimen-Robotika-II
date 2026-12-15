@@ -69,7 +69,7 @@ unsigned long lastIPPrintTime = 0;
 float currentLinear = 0.0f;
 float currentAngular = 0.0f;
 int currentGrip = 0;
-int currentLift = 0;
+int currentLift = 91; // 91 = LIFT_JOG_STOP_CODE (aman saat boot/failsafe; 180=Jog Naik, 179=Jog Turun, 0/90=Posisi AUTO)
 int currentCam = 90; // Default posisi tengah kamera (0 - 180 derajat)
 float batteryVoltage = 12.0f;
 
@@ -358,7 +358,7 @@ void handleLine(char *line) {
   }
   if (strncmp(line, "CMD:", 4) == 0) {
     float lin = 0.0f, ang = 0.0f;
-    int grip = 0, lift = 0, cam = -1;
+    int grip = 0, lift = currentLift, cam = -1;
     int parsed = sscanf(line + 4, "%f,%f,%d,%d,%d", &lin, &ang, &grip, &lift, &cam);
     if (parsed >= 4) {
       handleCommand(lin, ang, grip, lift, cam >= 0 ? cam : currentCam);
@@ -410,7 +410,7 @@ void loop() {
         float lin = doc["lin"] | 0.0f;
         float ang = doc["ang"] | 0.0f;
         int grip  = doc["grip"] | 0;
-        int lift  = doc["lift"] | 0;
+        int lift  = doc.containsKey("lift") ? (int)doc["lift"] : currentLift;
         int cam   = doc.containsKey("cam") ? (int)doc["cam"] : currentCam;
 
         handleCommand(lin, ang, grip, lift, cam);
@@ -440,11 +440,11 @@ void loop() {
     }
   }
 
-  // 3. Failsafe: jika tidak ada perintah valid > 500 ms -> motor & lift berhenti
-  if ((!motorsStopped || currentLift != 0) && millis() - lastCmdMs > FAILSAFE_MS) {
+  // 3. Failsafe: jika tidak ada perintah valid > 500 ms -> motor & jog lift berhenti
+  if ((!motorsStopped || currentLift == 180 || currentLift == 179) && millis() - lastCmdMs > FAILSAFE_MS) {
     applyMotorControl(0.0f, 0.0f);
-    if (currentLift != 0) {
-      currentLift = 0;
+    if (currentLift == 180 || currentLift == 179) {
+      currentLift = 91; // LIFT_JOG_STOP_CODE: tahan lift di posisi sekarang
       Serial2.printf("ACT:%d,%d,%d\n", currentCam, currentLift, currentGrip);
     }
     motorsStopped = true;

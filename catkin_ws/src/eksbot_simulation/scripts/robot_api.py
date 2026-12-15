@@ -56,11 +56,17 @@ BASE_ANGULAR = 2.0        # rad/s kecepatan belok dasar (ditingkatkan dari 1.2 a
 REF_AREA = 320 * 240      # resolusi acuan ambang area (QVGA)
 GRIP_AREA_REF = 12000     # luas bbox (QVGA) saat target dianggap sudah dalam jangkauan gripper
 
-PICKUP_STEPS = [          # (aksi, jeda setelah aksi dalam detik)
+LIFT_POS_DOWN = 0         # Mode posisi AUTO: posisi bawah (0 step)
+LIFT_POS_UP = 90          # Mode posisi AUTO: posisi angkat (map 90/180 * STEPPER_MAX_STEPS)
+LIFT_JOG_STOP = 91        # Mode Hybrid NEMA 17: hentikan jog & tahan posisi
+LIFT_JOG_DOWN = 179       # Mode Hybrid NEMA 17: putar turun terus selama tombol I ditahan
+LIFT_JOG_UP = 180         # Mode Hybrid NEMA 17: putar naik terus selama tombol U ditahan
+
+PICKUP_STEPS = [          # (aksi, jeda setelah aksi dalam detik) — Mode Posisi NEMA 17
     ("stop", 0.2),
-    ("grip_close", 0.6),
-    ("lift_up", 2.0),     # Putar stepper naik selama 2.0 detik lalu stop
-    ("lift_stop", 0.1),
+    ("lift_down", 0.8),   # Turun ke posisi 0 (bawah) sebelum jepit
+    ("grip_close", 0.6),  # Jepit kubus
+    ("lift_up", 1.0),     # Angkat ke posisi 90 (atas)
 ]
 
 PID_DEFAULT = {
@@ -118,7 +124,7 @@ class RobotAPI:
         self.current_linear_x = 0.0
         self.current_angular_z = 0.0
         self.current_gripper = 0   # 0: OPEN, 90: CLOSED
-        self.current_lift = 0      # 0: DOWN, 90: UP
+        self.current_lift = LIFT_JOG_STOP  # 91: STOP/HOLD (Hybrid: 180=Jog Naik, 179=Jog Turun, 0/90=Posisi AUTO)
         self.current_camera = 90   # Sudut Servo Kamera (0 - 180, default 90 netral)
         self.battery_v = 12.0
         self.battery_pct = 95
@@ -250,15 +256,21 @@ class RobotAPI:
         self.move(self.current_linear_x, self.current_angular_z)
 
     def set_lift(self, angle_or_state):
-        """Mengatur arah putar stepper lift kontinu: STOP (0), UP (90), DOWN (180)."""
+        """Mengatur stepper lift Mode Hybrid NEMA 17 (POS: 0/90; JOG: 180=UP, 179=DOWN, 91=STOP)."""
         if isinstance(angle_or_state, str):
             s = angle_or_state.strip().upper()
-            if s in ["UP", "NAIK"]:
-                angle = 90
+            if s in ["JOG_UP"]:
+                angle = LIFT_JOG_UP
+            elif s in ["JOG_DOWN"]:
+                angle = LIFT_JOG_DOWN
+            elif s in ["STOP", "JOG_STOP", "HOLD"]:
+                angle = LIFT_JOG_STOP
+            elif s in ["UP", "NAIK"]:
+                angle = LIFT_POS_UP
             elif s in ["DOWN", "TURUN"]:
-                angle = 180
+                angle = LIFT_POS_DOWN
             else:
-                angle = 0
+                angle = LIFT_JOG_STOP
         else:
             angle = int(angle_or_state)
 
@@ -323,6 +335,7 @@ class Controller:
 
         self._held = set()
         self._held_ts = 0.0
+        self._lift_jogging = False
         self._cam_f = float(getattr(self.robot, "current_camera", 90))
         self._cam_ts = time.time()
         self._auto_cam_ts = time.time()
@@ -460,11 +473,20 @@ class Controller:
                 self.robot.set_gripper("CLOSE" if str(value).lower() in ("close", "1", "true") else "OPEN")
             elif name == "lift":
                 val = str(value).lower()
-                if val in ("up", "naik", "90", "1"):
+                if val in ("jog_up", "180"):
+                    self._lift_jogging = True
+                    self.robot.set_lift("JOG_UP")
+                elif val in ("jog_down", "179"):
+                    self._lift_jogging = True
+                    self.robot.set_lift("JOG_DOWN")
+                elif val in ("up", "naik", "90", "1"):
+                    self._lift_jogging = False
                     self.robot.set_lift("UP")
-                elif val in ("down", "turun", "180", "2"):
+                elif val in ("down", "turun", "0"):
+                    self._lift_jogging = False
                     self.robot.set_lift("DOWN")
                 else:
+                    self._lift_jogging = False
                     self.robot.set_lift("STOP")
             elif name == "cam":
                 self.robot.set_camera(int(value))
@@ -507,7 +529,8 @@ class Controller:
         self.mode = "MANUAL"
         self.phase = "IDLE"
         self._cmd = (0.0, 0.0)
-        self.robot.current_lift = 0
+        self._lift_jogging = False
+        self.robot.current_lift = LIFT_JOG_STOP
         self.robot.stop()
         self._event("E-STOP")
 
@@ -518,7 +541,8 @@ class Controller:
             self.vision.reset_tracker()
         self._pending_lock = None
         self._cmd = (0.0, 0.0)
-        self.robot.current_lift = 0
+        self._lift_jogging = False
+        self.robot.current_lift = LIFT_JOG_STOP
         self.robot.current_camera = int(CAM_AUTO_MAX_DEG)
         self._cam_f = float(CAM_AUTO_MAX_DEG)
         self.robot.stop()
@@ -575,13 +599,24 @@ class Controller:
         self._pickup_idx = -1
 
     def _sync_held_lift(self, send_now=False):
-        """Sinkronkan arah putar stepper lift dari tombol U/I yang sedang ditahan."""
+        """Mode Hybrid NEMA 17: tahan U/I = jog (180/179), lepas = stop/hold (91) tanpa timpa mode posisi."""
         if self.phase == "PICKUP":
             return
         if self._held and time.time() - self._held_ts > KEY_TIMEOUT:
             self._held = set()
         lift_dir = ("lift_up" in self._held) - ("lift_down" in self._held)
-        desired = 90 if lift_dir > 0 else (180 if lift_dir < 0 else 0)
+        if lift_dir > 0:
+            self._lift_jogging = True
+            desired = LIFT_JOG_UP
+        elif lift_dir < 0:
+            self._lift_jogging = True
+            desired = LIFT_JOG_DOWN
+        elif self._lift_jogging or self.robot.current_lift in (LIFT_JOG_UP, LIFT_JOG_DOWN):
+            self._lift_jogging = False
+            desired = LIFT_JOG_STOP
+        else:
+            return
+
         if self.robot.current_lift != desired:
             if send_now:
                 self.robot.set_lift(desired)
@@ -617,7 +652,7 @@ class Controller:
                 if self.vision:
                     self.vision.reset_tracker()
                 self._pickup_idx = -1
-                self.robot.set_lift("STOP")
+                self._lift_jogging = False
                 self.robot.set_camera(int(CAM_AUTO_MAX_DEG))
                 self._cam_f = float(CAM_AUTO_MAX_DEG)
                 self._reset_pid_state()
@@ -868,7 +903,9 @@ class Controller:
             self._reset_pid_state()
             if self.phase == "PICKUP":
                 self.phase = "FOLLOWING"
-            self.robot.current_lift = 0
+            self._lift_jogging = False
+            if self.robot.current_lift in (LIFT_JOG_UP, LIFT_JOG_DOWN):
+                self.robot.current_lift = LIFT_JOG_STOP
             self.robot.stop()
 
     # ------------------------------------------------------------------
