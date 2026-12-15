@@ -17,6 +17,8 @@ Cara run:
 """
 
 import argparse
+import os
+import signal
 import sys
 import time
 import webbrowser
@@ -100,7 +102,34 @@ def mouse_cb_factory(ctrl, state):
 # ============================================================
 # MAIN
 # ============================================================
+PID_LOCK_FILE = "/tmp/eksbot2_main.pid"
+
+
+def ensure_single_instance():
+    """Hentikan proses main.py lama jika masih hidup di background agar tidak rebutan UDP (bikin servo bergetar/ketahan)."""
+    my_pid = os.getpid()
+    if os.path.isfile(PID_LOCK_FILE):
+        try:
+            old_pid = int(open(PID_LOCK_FILE).read().strip())
+            if old_pid != my_pid and old_pid > 1:
+                cmdline_path = f"/proc/{old_pid}/cmdline"
+                if os.path.isfile(cmdline_path):
+                    cmdline = open(cmdline_path, "rb").read().decode("utf-8", errors="ignore")
+                    if "main.py" in cmdline:
+                        print(f"[MAIN] Menghentikan main.py lama di background (PID {old_pid}) agar tidak bentrok UDP!")
+                        os.kill(old_pid, signal.SIGTERM)
+                        time.sleep(0.35)
+        except Exception:
+            pass
+    try:
+        with open(PID_LOCK_FILE, "w") as f:
+            f.write(str(my_pid))
+    except Exception:
+        pass
+
+
 def main():
+    ensure_single_instance()
     args = parse_args()
 
     print("==================================================")

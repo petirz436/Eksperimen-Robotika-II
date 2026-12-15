@@ -27,6 +27,7 @@
 #include <ArduinoJson.h>
 #include "esp_http_server.h"
 #include <Update.h>
+#include "driver/gpio.h"
 
 // PIN CONFIGURATION MOTOR DRIVER (L298N / BTS7960) - Sesuai program_dimas
 #define ENA_PIN 4   // PWM Speed Left
@@ -44,6 +45,55 @@
 // PIN SENSOR BATERAI (ADC Input-Only GPIO34)
 #define PIN_BATTERY_ADC 34
 #define BATT_DIVIDER_RATIO 4.0f // Rasio pembagi tegangan (misal 30k:10k) untuk LiPo 3S (11.1V - 12.6V)
+
+// PIN ENCODER QUADRATURE JGA25-370 (Sesuai Skematik PCB E2 & E3)
+// Motor Kiri (E3, OT1/OT2): ENA2 = IO14, ENB2 = IO12 (catatan: IO12 strapping pin, pastikan EN+ di 3.3V)
+// Motor Kanan (E2, OT3/OT4): ENA = IO26, ENB = IO27
+#define ENC_L_A_PIN 14
+#define ENC_L_B_PIN 12
+#define ENC_R_A_PIN 26
+#define ENC_R_B_PIN 27
+#define ENC_L_INVERT 0 // Ubah ke 1 jika hitungan roda kiri terbalik saat didorong tangan
+#define ENC_R_INVERT 0 // Ubah ke 1 jika hitungan roda kanan terbalik saat didorong tangan
+#define ENC_DEBOUNCE_US 500UL // Filter noise PWM motor (maks 300 RPM @ 234 tick/rev = ~855 us/tick)
+
+volatile long encTicksL = 0;
+volatile long encTicksR = 0;
+volatile int8_t motorDirL = 0; // +1 = maju, -1 = mundur, 0 = diam
+volatile int8_t motorDirR = 0;
+volatile unsigned long lastEncLUs = 0;
+volatile unsigned long lastEncRUs = 0;
+portMUX_TYPE encMux = portMUX_INITIALIZER_UNLOCKED;
+
+void IRAM_ATTR isrEncL() {
+  unsigned long nowUs = micros();
+  if (nowUs - lastEncLUs < ENC_DEBOUNCE_US) return;
+  lastEncLUs = nowUs;
+  int dir;
+  if (motorDirL != 0) {
+    // Saat motor aktif, ikuti arah perintah motor agar maju pasti (+) & mundur pasti (-)
+    dir = motorDirL;
+  } else {
+    // Saat didorong manual, baca pin B memakai gpio_get_level (IRAM-safe)
+    dir = gpio_get_level((gpio_num_t)ENC_L_B_PIN) ? 1 : -1;
+    if (ENC_L_INVERT) dir = -dir;
+  }
+  encTicksL += dir;
+}
+
+void IRAM_ATTR isrEncR() {
+  unsigned long nowUs = micros();
+  if (nowUs - lastEncRUs < ENC_DEBOUNCE_US) return;
+  lastEncRUs = nowUs;
+  int dir;
+  if (motorDirR != 0) {
+    dir = motorDirR;
+  } else {
+    dir = gpio_get_level((gpio_num_t)ENC_R_B_PIN) ? 1 : -1;
+    if (ENC_R_INVERT) dir = -dir;
+  }
+  encTicksR += dir;
+}
 
 // KONFIGURASI WI-FI & UDP
 const char* STA_SSID = "dimas-cam";      // Konek ke SoftAP ESP32-CAM (192.168.4.10)
@@ -270,6 +320,10 @@ void applyMotorControl(float linear_x, float angular_z) {
   int pwm_left  = (raw_pwm_left > 0) ? (MIN_PWM + (int)((raw_pwm_left * (255 - MIN_PWM)) / 255)) : 0;
   int pwm_right = (raw_pwm_right > 0) ? (MIN_PWM + (int)((raw_pwm_right * (255 - MIN_PWM)) / 255)) : 0;
 
+  // Catat arah putaran motor aktif untuk pembacaan tanda encoder (+/-)
+  motorDirL = (pwm_left > 0) ? (v_left >= 0.0f ? 1 : -1) : 0;
+  motorDirR = (pwm_right > 0) ? (v_right >= 0.0f ? 1 : -1) : 0;
+
   // Motor Kiri
   digitalWrite(IN1_PIN, v_left >= 0 ? HIGH : LOW);
   digitalWrite(IN2_PIN, v_left >= 0 ? LOW : HIGH);
@@ -303,9 +357,18 @@ void setup() {
   pinMode(IN3_PIN, OUTPUT);
   pinMode(IN4_PIN, OUTPUT);
 
-  // Kirim posisi awal aktuator ke Arduino Nano
+  // Inisialisasi Quadrature Encoder JGA25-370 (mode 1x RISING: ~234 tick/putaran @ gearbox 1:21.3)
+  pinMode(ENC_L_A_PIN, INPUT_PULLUP);
+  pinMode(ENC_L_B_PIN, INPUT_PULLUP);
+  pinMode(ENC_R_A_PIN, INPUT_PULLUP);
+  pinMode(ENC_R_B_PIN, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(ENC_L_A_PIN), isrEncL, RISING);
+  attachInterrupt(digitalPinToInterrupt(ENC_R_A_PIN), isrEncR, RISING);
+
+  // Kirim posisi awal aktuator ke Arduino Nano (dengan checksum sum)
   delay(100);
-  Serial2.printf("ACT:%d,%d,%d\n", currentCam, currentLift, currentGrip);
+  Serial2.printf("ACT:%d,%d,%d,%d\n", currentCam, currentLift, currentGrip,
+                 currentCam + currentLift + currentGrip);
 
   // Inisialisasi Wi-Fi Station murni ke ESP32-CAM ("dimas-cam") dengan Static IP 192.168.4.10
   // (Lebih hemat daya & stabil daripada AP_STA; auto-reconnect di loop())
@@ -336,6 +399,27 @@ void setup() {
                 UDP_PORT, WiFi.localIP().toString().c_str());
 }
 
+void sendActuatorToNano(bool force = false) {
+  static int lastSentCam = -1;
+  static int lastSentLift = -1;
+  static int lastSentGrip = -1;
+  static unsigned long lastSentMs = 0;
+
+  unsigned long now = millis();
+  bool changed = (currentCam != lastSentCam) || (currentLift != lastSentLift) || (currentGrip != lastSentGrip);
+  // Refresh cepat 80 ms (bukan 500 ms) agar jika 1 paket UART kena noise langsung pulih instan
+  bool periodicSync = (now - lastSentMs >= 80);
+
+  if (force || changed || periodicSync) {
+    int chk = currentCam + currentLift + currentGrip;
+    Serial2.printf("ACT:%d,%d,%d,%d\n", currentCam, currentLift, currentGrip, chk);
+    lastSentCam = currentCam;
+    lastSentLift = currentLift;
+    lastSentGrip = currentGrip;
+    lastSentMs = now;
+  }
+}
+
 void handleCommand(float lin, float ang, int grip, int lift, int cam = -1) {
   applyMotorControl(lin, ang);
   currentGrip = constrain(grip, 0, 180);
@@ -344,8 +428,8 @@ void handleCommand(float lin, float ang, int grip, int lift, int cam = -1) {
     currentCam = constrain(cam, 0, 180);
   }
 
-  // Teruskan instruksi aktuator (Kamera, Lift, Gripper) ke Arduino Nano via Serial2
-  Serial2.printf("ACT:%d,%d,%d\n", currentCam, currentLift, currentGrip);
+  // Kirim ke Arduino Nano hanya saat berubah / keepalive jog (kurangi spam & noise UART)
+  sendActuatorToNano(false);
 
   lastCmdMs = millis();
   motorsStopped = (lin == 0.0f && ang == 0.0f);
@@ -388,39 +472,50 @@ void loop() {
     WiFi.begin(STA_SSID, STA_PASS);
   }
 
-  // 1. Terima paket nirkabel UDP langsung dari Laptop / ESP32-CAM
+  // 1. Kuras SEMUA paket UDP masuk dan eksekusi hanya perintah TERBARU (hilangkan delay/antrian lag!)
   static IPAddress lastClientIP;
   static uint16_t lastClientPort = 0;
-  int packetSize = udp.parsePacket();
-  if (packetSize > 0) {
+  bool gotMove = false;
+  float latestLin = 0.0f, latestAng = 0.0f;
+  int latestGrip = currentGrip, latestLift = currentLift, latestCam = currentCam;
+
+  while (udp.parsePacket() > 0) {
     IPAddress remote = udp.remoteIP();
     uint16_t rport = udp.remotePort();
     char packetBuffer[256];
     int len = udp.read(packetBuffer, sizeof(packetBuffer) - 1);
-    if (len > 0) {
-      packetBuffer[len] = 0;
+    if (len <= 0) continue;
+    packetBuffer[len] = 0;
 
-      StaticJsonDocument<256> doc;
-      DeserializationError error = deserializeJson(doc, packetBuffer);
-      if (!error && (doc.containsKey("lin") || doc.containsKey("ang"))) {
-        if (remote != IPAddress(192, 168, 4, 1)) {
-          lastClientIP = remote;
-          lastClientPort = rport;
-        }
-        float lin = doc["lin"] | 0.0f;
-        float ang = doc["ang"] | 0.0f;
-        int grip  = doc["grip"] | 0;
-        int lift  = doc.containsKey("lift") ? (int)doc["lift"] : currentLift;
-        int cam   = doc.containsKey("cam") ? (int)doc["cam"] : currentCam;
-
-        handleCommand(lin, ang, grip, lift, cam);
-
-        static unsigned long lastUdpPrint = 0;
-        if (millis() - lastUdpPrint > 300) {
-          lastUdpPrint = millis();
-          Serial.printf("[RECV UDP NIRKABEL] Lin:%.2f | Ang:%.2f | Cam:%d | Grip:%d | Lift:%d\n", lin, ang, currentCam, grip, lift);
-        }
+    StaticJsonDocument<256> doc;
+    DeserializationError error = deserializeJson(doc, packetBuffer);
+    if (!error && doc.containsKey("cmd") && strcmp(doc["cmd"], "reset_odom") == 0) {
+      portENTER_CRITICAL(&encMux);
+      encTicksL = 0;
+      encTicksR = 0;
+      portEXIT_CRITICAL(&encMux);
+    } else if (!error && (doc.containsKey("lin") || doc.containsKey("ang"))) {
+      if (remote != IPAddress(192, 168, 4, 1)) {
+        lastClientIP = remote;
+        lastClientPort = rport;
       }
+      latestLin  = doc["lin"] | 0.0f;
+      latestAng  = doc["ang"] | 0.0f;
+      latestGrip = doc["grip"] | 0;
+      latestLift = doc.containsKey("lift") ? (int)doc["lift"] : currentLift;
+      latestCam  = doc.containsKey("cam") ? (int)doc["cam"] : currentCam;
+      gotMove = true;
+    }
+  }
+
+  if (gotMove) {
+    handleCommand(latestLin, latestAng, latestGrip, latestLift, latestCam);
+
+    static unsigned long lastUdpPrint = 0;
+    if (millis() - lastUdpPrint > 300) {
+      lastUdpPrint = millis();
+      Serial.printf("[RECV UDP NIRKABEL] Lin:%.2f | Ang:%.2f | Cam:%d | Grip:%d | Lift:%d\n",
+                    latestLin, latestAng, currentCam, latestGrip, latestLift);
     }
   }
 
@@ -445,35 +540,38 @@ void loop() {
     applyMotorControl(0.0f, 0.0f);
     if (currentLift == 180 || currentLift == 179) {
       currentLift = 91; // LIFT_JOG_STOP_CODE: tahan lift di posisi sekarang
-      Serial2.printf("ACT:%d,%d,%d\n", currentCam, currentLift, currentGrip);
+      sendActuatorToNano(true);
     }
     motorsStopped = true;
     Serial.println("[FAILSAFE] Tidak ada perintah > 500 ms -> motor & lift STOP");
   }
 
-  // 4. Kirim pembacaan tegangan baterai nirkabel (UDP) & kabel (Serial2) tiap 1 detik
+  // 4. Pembacaan tegangan baterai tiap 1 detik + telemetri encoder & baterai 10 Hz via UDP
   static unsigned long lastBattMs = 0;
+  static unsigned long lastTelemMs = 0;
+  static int batteryPct = 95;
+
   if (millis() - lastBattMs > 1000) {
     lastBattMs = millis();
     int raw = analogRead(PIN_BATTERY_ADC);
     float v = (raw / 4095.0f) * 3.3f * BATT_DIVIDER_RATIO;
     if (v < 3.0f) v = 12.0f; // Default nilai aman jika resistor divider belum terpasang
     batteryVoltage = v;
-    int pct = (v >= 9.0f) ? constrain((int)((v - 9.9f) / (12.6f - 9.9f) * 100), 0, 100) : 95;
+    batteryPct = (v >= 9.0f) ? constrain((int)((v - 9.9f) / (12.6f - 9.9f) * 100), 0, 100) : 95;
 
-    // Kirim via kabel Serial2
+    // Kirim via kabel Serial2 & ke ESP32-CAM / broadcast tiap 1 detik
     Serial2.printf("BATT:%.2f\n", v);
-
-    // Kirim nirkabel via UDP langsung ke Laptop, ESP32-CAM (192.168.4.1), dan broadcast (192.168.4.255)
     if (WiFi.status() == WL_CONNECTED) {
-      char battBuf[64];
-      int blen = snprintf(battBuf, sizeof(battBuf), "{\"batt\":%.2f,\"pct\":%d}\n", v, pct);
+      long tl = 0, tr = 0;
+      portENTER_CRITICAL(&encMux);
+      tl = encTicksL;
+      tr = encTicksR;
+      portEXIT_CRITICAL(&encMux);
 
-      if (lastClientPort > 0) {
-        udp.beginPacket(lastClientIP, lastClientPort);
-        udp.write((const uint8_t*)battBuf, blen);
-        udp.endPacket();
-      }
+      char battBuf[96];
+      int blen = snprintf(battBuf, sizeof(battBuf),
+                          "{\"batt\":%.2f,\"pct\":%d,\"enc_l\":%ld,\"enc_r\":%ld}\n",
+                          batteryVoltage, batteryPct, tl, tr);
 
       udp.beginPacket(IPAddress(192, 168, 4, 1), UDP_PORT);
       udp.write((const uint8_t*)battBuf, blen);
@@ -483,6 +581,24 @@ void loop() {
       udp.write((const uint8_t*)battBuf, blen);
       udp.endPacket();
     }
+  }
+
+  // Kirim telemetri encoder + baterai 4 Hz (tiap 250 ms) agar Wi-Fi AP ESP32-CAM tidak sesak
+  if (WiFi.status() == WL_CONNECTED && lastClientPort > 0 && millis() - lastTelemMs >= 250) {
+    lastTelemMs = millis();
+    long tl = 0, tr = 0;
+    portENTER_CRITICAL(&encMux);
+    tl = encTicksL;
+    tr = encTicksR;
+    portEXIT_CRITICAL(&encMux);
+
+    char telemBuf[96];
+    int tlen = snprintf(telemBuf, sizeof(telemBuf),
+                        "{\"batt\":%.2f,\"pct\":%d,\"enc_l\":%ld,\"enc_r\":%ld}\n",
+                        batteryVoltage, batteryPct, tl, tr);
+    udp.beginPacket(lastClientIP, lastClientPort);
+    udp.write((const uint8_t*)telemBuf, tlen);
+    udp.endPacket();
   }
 
   delay(2);

@@ -92,25 +92,121 @@ class VideoRecorder:
             print(f"[RECORDER] Mulai merekam video: {self.filepath} ({frame_size[0]}x{frame_size[1]} @ {fps:.1f}fps)")
             return self.filename
 
+    def _draw_cv_overlay(self, img, t, sx, sy):
+        """Gambar seluruh overlay ComVi & HUD ke frame rekaman agar hasil analisis lengkap."""
+        H, W = img.shape[:2]
+        tcol_map = {"RED": (90, 90, 255), "GREEN": (100, 217, 76), "BLUE": (255, 168, 74), "YELLOW": (0, 215, 255)}
+        xcol_map = {"lime": (0, 252, 124), "red": (64, 64, 255), "cyan": (255, 229, 0),
+                    "yellow": (0, 230, 255), "white": (255, 255, 255), "black": (0, 0, 0)}
+        col_name = str(t.get("color", "RED"))
+        tc = tcol_map.get(col_name, (255, 255, 255))
+
+        def draw_lbl(txt, x, y, color=(255, 255, 255), align="left"):
+            font = cv.FONT_HERSHEY_SIMPLEX
+            scale = 0.44
+            (tw, th), _ = cv.getTextSize(txt, font, scale, 1)
+            lx = int(x - tw - 8) if align == "right" else (int(x - (tw + 8) // 2) if align == "center" else int(x))
+            lx = max(2, min(lx, W - tw - 10))
+            ly = max(2, min(int(y), H - th - 8))
+            cv.rectangle(img, (lx, ly), (lx + tw + 8, ly + th + 6), (0, 0, 0), -1)
+            cv.putText(img, txt, (lx + 4, ly + th + 2), font, scale, color, 1, cv.LINE_AA)
+
+        aim = t.get("aim", [160, 120])
+        ax, ay = int(round(aim[0] * sx)), int(round(aim[1] * sy))
+
+        # 1. Kandidat warna (saat belum lock)
+        if not t.get("tracking"):
+            for tg in t.get("targets", []):
+                bx, by, bw, bh = tg["bbox"]
+                p1 = (int(bx * sx), int(by * sy))
+                p2 = (int((bx + bw) * sx), int((by + bh) * sy))
+                cv.rectangle(img, p1, p2, tc, 1)
+                draw_lbl(f"#{tg['id']}", p1[0], max(4, p1[1] - 18), tc)
+
+        # 2. Target Base mendatar (saat RETURN_BASE / AT_BASE)
+        if t.get("base_found") and t.get("base_bbox"):
+            bx, by, bw, bh = t["base_bbox"]
+            p1 = (int(bx * sx), int(by * sy))
+            p2 = (int((bx + bw) * sx), int((by + bh) * sy))
+            cv.rectangle(img, p1, p2, (255, 255, 0), 2)
+            draw_lbl(f"BASE {col_name} ({t.get('base_aspect', 0):.1f}x)", p1[0], max(4, p1[1] - 18), (255, 255, 0))
+
+        # 3. Target terkunci (bracket merah + garis aim + vektor gerak)
+        if t.get("tracking") and t.get("bbox"):
+            bx, by, bw, bh = t["bbox"]
+            x1, y1 = int(bx * sx), int(by * sy)
+            x2, y2 = int((bx + bw) * sx), int((by + bh) * sy)
+            ln = max(8, min(20, (x2 - x1) // 3))
+            red = (59, 59, 255)
+            for cx_k, cy_k, dx_k, dy_k in ((x1, y1, 1, 1), (x2, y1, -1, 1), (x1, y2, 1, -1), (x2, y2, -1, -1)):
+                cv.line(img, (cx_k, cy_k), (cx_k + dx_k * ln, cy_k), red, 2)
+                cv.line(img, (cx_k, cy_k), (cx_k, cy_k + dy_k * ln), red, 2)
+            tcx, tcy = t.get("target_center", [160, 120])
+            tx, ty = int(tcx * sx), int(tcy * sy)
+            cv.line(img, (ax, ay), (tx, ty), (80, 80, 255), 1, cv.LINE_AA)
+            cv.circle(img, (tx, ty), 4, red, -1)
+            if float(t.get("obj_speed", 0)) > 18 and t.get("pred_target"):
+                px, py = int(t["pred_target"][0] * sx), int(t["pred_target"][1] * sy)
+                cv.arrowedLine(img, (tx, ty), (px, py), (0, 204, 255), 2, tipLength=0.25)
+            draw_lbl(f"LOCK {col_name} A:{t.get('area', 0)}", x1, max(4, y1 - 18), (107, 107, 255))
+
+        # 4. Crosshair
+        xh = t.get("crosshair") or {}
+        if xh.get("visible", True):
+            xc = xcol_map.get(xh.get("color", "lime"), (0, 252, 124))
+            sz = int(round(xh.get("size", 24) * sx))
+            gp = int(round(xh.get("gap", 6) * sx)) if xh.get("style") == "gapcross" else 0
+            th = max(1, int(xh.get("thickness", 2)))
+            st = xh.get("style", "cross")
+            if st == "circle":
+                cv.circle(img, (ax, ay), sz, xc, th, cv.LINE_AA)
+                cv.circle(img, (ax, ay), max(2, th), xc, -1)
+            elif st == "dot":
+                cv.circle(img, (ax, ay), max(3, th * 2), xc, -1)
+            else:
+                cv.line(img, (ax - sz, ay), (ax - gp, ay), xc, th)
+                cv.line(img, (ax + gp, ay), (ax + sz, ay), xc, th)
+                cv.line(img, (ax, ay - sz), (ax, ay - gp), xc, th)
+                cv.line(img, (ax, ay + gp), (ax, ay + sz), xc, th)
+
+        # 5. HUD Header & Footer (status, PID, aktuator, odometri)
+        mode = t.get("mode", "MANUAL")
+        phase = t.get("phase", "IDLE")
+        fps = float(t.get("fps", 0.0))
+        bv = float(t.get("battery_v", 12.0))
+        bp = int(t.get("battery_pct", 95))
+        draw_lbl(f"{mode} | {phase} | {col_name}", 6, 6, (0, 204, 255) if mode == "AUTO" else (255, 211, 159))
+        draw_lbl(f"{fps:.1f} FPS | {bv:.1f}V ({bp}%)", W - 6, 6, (100, 217, 76), "right")
+
+        grip_v = int(t.get("grip", 0))
+        grip_s = "JEPIT" if grip_v <= 45 else "BUKA"
+        lift_v = int(t.get("lift", 91))
+        lift_s = "JOG+" if lift_v == 180 else ("JOG-" if lift_v == 179 else ("HOLD" if lift_v == 91 else ("UP" if lift_v > 45 else "DN")))
+        pid_t = t.get("pid_terms") or [0, 0, 0, 0]
+        line1 = f"LIN {t.get('lin', 0):.2f}  ANG {t.get('ang', 0):.2f}  CAM {t.get('cam', 90)}deg  GRIP {grip_s}  LIFT {lift_s}"
+        line2 = (f"ERR {t.get('err_x', 0):.0f}px  PID {pid_t[0]:.2f}/{pid_t[1]:.2f}/{pid_t[2]:.2f}  "
+                 f"ODOM ({t.get('odom_x', 0):.2f},{t.get('odom_y', 0):.2f}m {t.get('odom_deg', 0):.0f}deg)  {time.strftime('%H:%M:%S')}")
+        draw_lbl(line1, 6, H - 40, (255, 255, 255))
+        draw_lbl(line2, 6, H - 20, (0, 255, 255))
+
     def write(self, frame, telemetry=None):
         with self._lock:
             if not self.is_recording:
                 return
             h, w = frame.shape[:2]
-            if self.writer is None or (w, h) != self.frame_size:
+            # Upscale 2x (320x240 -> 640x480) agar teks & overlay CV tajam pada rekaman MP4
+            scale = 2 if w <= 360 else 1
+            out_w, out_h = w * scale, h * scale
+            if self.writer is None or (out_w, out_h) != self.frame_size:
                 if self.writer:
                     self.writer.release()
-                self.frame_size = (w, h)
+                self.frame_size = (out_w, out_h)
                 fourcc = cv.VideoWriter_fourcc(*"mp4v")
-                self.writer = cv.VideoWriter(self.filepath, fourcc, 20.0, (w, h))
+                self.writer = cv.VideoWriter(self.filepath, fourcc, 20.0, (out_w, out_h))
 
-            frame_to_write = frame.copy()
+            frame_to_write = cv.resize(frame, (out_w, out_h), interpolation=cv.INTER_LINEAR) if scale > 1 else frame.copy()
             if telemetry:
-                mode = telemetry.get("mode", "MANUAL")
-                phase = telemetry.get("phase", "IDLE")
-                spd = round(telemetry.get("speed_scale", 1.0) * 100)
-                stamp = f"{mode} | {phase} | SPD {spd}% | {time.strftime('%H:%M:%S')}"
-                cv.putText(frame_to_write, stamp, (8, h - 8), cv.FONT_HERSHEY_SIMPLEX, 0.38, (0, 255, 255), 1, cv.LINE_AA)
+                self._draw_cv_overlay(frame_to_write, telemetry, float(out_w) / float(w), float(out_h) / float(h))
 
             self.writer.write(frame_to_write)
             self.frames_written += 1

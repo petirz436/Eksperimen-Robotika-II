@@ -44,10 +44,38 @@ MOVE_KEYS = {
     "KeyU": "lift_up", "KeyI": "lift_down", # Tahan U/I untuk putar stepper lift terus hingga tombol dilepas
 }
 CAM_TILT_DEG_PER_SEC = 45.0  # Kecepatan gerak sudut kamera saat tombol Q/E ditahan
-CAM_AUTO_MIN_DEG = 30.0      # Batas tunduk maksimal kamera saat AUTO tracking (derajat)
+CAM_AUTO_MIN_DEG = 20.0      # Batas tunduk aman SG90 (20° masih lihat capit penuh tanpa mentok mekanik di 15°)
 CAM_AUTO_MAX_DEG = 90.0      # Batas netral/atas kamera saat AUTO tracking (derajat)
-CAM_AUTO_DEADZONE_Y = 0.06   # Deadzone vertikal ternormalisasi agar kamera tidak jitter
-CAM_AUTO_MAX_DPS = 24.0      # Batas kecepatan auto-tilt kamera (derajat/detik) agar mulus
+CAM_AUTO_STEP_DEG = 15.0     # Besar langkah turun kamera per tahap (90 -> 75 -> 60 -> 45 -> 30 -> 25)
+CAM_STEP_SETTLE_SEC = 0.45   # Jeda diam (detik) menunggu servo selesai turun & frame stabil
+CAM_GRIP_OPEN_DEG = 60.0     # Sudut kamera saat gripper otomatis MEMBUKA (saat > 60° gripper tetap TUTUP)
+GRIP_OPEN_BACKUP_SEC = 0.35  # Jika objek sudah terlalu dekat saat gripper masih tutup, mundur singkat agar tidak ketahan
+
+LOST_PAUSE_SEC = 0.30        # Fase 0: diam 0.3 detik saat target hilang agar tidak membanting
+SEARCH_TILT_SEC = 1.10       # Fase 1: scan kamera naik-turun di tempat (jika tidak kabur ke pinggir)
+SEARCH_LEG1_SEC = 1.40       # Fase 2a: sapu arah pertama (ke arah terakhir target terlihat)
+SEARCH_LEG2_SEC = 2.40       # Fase 2b: sapu balik ke sisi berlawanan (cari kanan-kiri penuh)
+SEARCH_BACKUP_SEC = 0.90     # Fase 3 (opsi terakhir): mundur pelan untuk buka jarak pandang
+SEARCH_POST_SCAN_SEC = 3.80  # Fase 4: scan ulang kanan-kiri + kamera atas-bawah setelah mundur
+SEARCH_DURATION_SEC = (
+    LOST_PAUSE_SEC + SEARCH_TILT_SEC + SEARCH_LEG1_SEC + SEARCH_LEG2_SEC
+    + SEARCH_BACKUP_SEC + SEARCH_POST_SCAN_SEC
+)
+SEARCH_EDGE_NORM_X = 0.35    # Jika |norm_x| > 0.35 saat hilang, langsung scan kiri-kanan dulu
+SEARCH_SWEEP_ANG = 0.65      # Kecepatan putar cari kanan-kiri pelan & terkendali (rad/s)
+SEARCH_BACKUP_LIN = -0.22    # Kecepatan mundur pelan saat opsi terakhir search (m/s)
+
+STEER_DEADBAND_NORM = 0.08   # Deadband halus di tengah frame (|norm_x| <= 0.08 -> lurus)
+ANG_SLEW_RATE = 2.5          # Batas laju perubahan belok (rad/s^2) agar tidak zigzag / menyentak
+AUTO_FOLLOW_MIN_LIN = 0.22   # Kecepatan maju minimal AUTO FOLLOWING agar kuat membawa beban NEMA 17
+AUTO_INTAKE_LIN = 0.20       # Kecepatan maju AUTO INTAKE agar tidak macet gesekan statis dari diam
+AUTO_KICKSTART_LIN = 0.26    # Dorongan awal lembut (m/s) saat mulai jalan lagi setelah diam / re-lock
+AUTO_KICKSTART_SEC = 0.18    # Durasi dorongan awal (detik) untuk menembus gesekan statis roda
+
+GRIP_AREA_RATIO = 0.045      # Minimal luas bbox (~3450 px^2 @ 320x240); makin kecil = makin mudah jepit
+GRIP_Y_BOTTOM_RATIO = 0.40   # Sisi bawah kubus >= 40% dari ATAS layar (0.0=atas, 1.0=bawah; makin KECIL = makin longgar!)
+GRIP_MAX_NORM_X = 0.45       # Toleransi kelurusan horizontal kubus di dalam mulut capit
+GRIP_CONFIRM_SEC = 0.15      # Konfirmasi stabil (~2-3 frame) sebelum menutup gripper agar tidak false-trigger
 
 KEY_TIMEOUT = 0.8         # detik: tombol "ditahan" dianggap lepas jika heartbeat berhenti
 MAX_LINEAR = 2.0         # m/s, sama dengan MAX_SPEED di firmware kontrol
@@ -56,6 +84,9 @@ BASE_ANGULAR = 2.0        # rad/s kecepatan belok dasar (ditingkatkan dari 1.2 a
 REF_AREA = 320 * 240      # resolusi acuan ambang area (QVGA)
 GRIP_AREA_REF = 12000     # luas bbox (QVGA) saat target dianggap sudah dalam jangkauan gripper
 
+GRIP_CLOSE_ANGLE = 0      # Fisik robot: 0° = MENUTUP / JEPIT (posisi aman saat boot & perjalanan)
+GRIP_OPEN_ANGLE = 90      # Fisik robot: 90° = MEMBUKA lebar untuk menerima kubus
+
 LIFT_POS_DOWN = 0         # Mode posisi AUTO: posisi bawah (0 step)
 LIFT_POS_UP = 90          # Mode posisi AUTO: posisi angkat (map 90/180 * STEPPER_MAX_STEPS)
 LIFT_JOG_STOP = 91        # Mode Hybrid NEMA 17: hentikan jog & tahan posisi
@@ -63,18 +94,17 @@ LIFT_JOG_DOWN = 179       # Mode Hybrid NEMA 17: putar turun terus selama tombol
 LIFT_JOG_UP = 180         # Mode Hybrid NEMA 17: putar naik terus selama tombol U ditahan
 
 PICKUP_STEPS = [          # (aksi, jeda setelah aksi dalam detik) — Mode Posisi NEMA 17
-    ("stop", 0.2),
-    ("lift_down", 0.8),   # Turun ke posisi 0 (bawah) sebelum jepit
-    ("grip_close", 0.6),  # Jepit kubus
-    ("lift_up", 1.0),     # Angkat ke posisi 90 (atas)
+    ("stop", 0.15),       # Hentikan roda seketika
+    ("grip_close", 0.9),  # Langsung jepit erat kubus (kirim UDP kontinu tiap frame)
+    ("lift_up", 1.2),     # Angkat kubus ke posisi 90 (atas)
 ]
 
 PID_DEFAULT = {
-    "kp": 2.20,           # Proportional gain belok tracking (rad/s per unit norm_x)
-    "ki": 0.10,           # Integral gain untuk hilangkan steady-state offset
-    "kd": 0.25,           # Derivative gain untuk redam osilasi saat belok cepat
-    "i_max": 0.50,        # Batas anti-windup suku integral (rad/s)
-    "cam_kp": 28.0,       # Kecepatan respon auto-tilt kamera (deg/s per unit norm_y)
+    "kp": 1.25,           # Proportional gain belok tracking (kalem untuk kamera Wi-Fi agar tidak zigzag)
+    "ki": 0.00,           # Integral gain (mulai 0; naikkan tipis 0.05-0.15 jika ada offset tetap)
+    "kd": 0.25,           # Derivative gain untuk redam osilasi / overshoot
+    "i_max": 0.35,        # Batas anti-windup suku integral (rad/s)
+    "cam_kp": 28.0,       # Disimpan untuk kompatibilitas HMI (auto-tilt memakai langkah 15°/tahap)
 }
 
 CROSSHAIR_DEFAULT = {
@@ -123,7 +153,7 @@ class RobotAPI:
         # State Kecepatan, Servo & Baterai Terakhir
         self.current_linear_x = 0.0
         self.current_angular_z = 0.0
-        self.current_gripper = 0   # 0: OPEN, 90: CLOSED
+        self.current_gripper = GRIP_CLOSE_ANGLE  # 0: CLOSED/JEPIT, 90: OPEN/BUKA (sesuai fisik servo)
         self.current_lift = LIFT_JOG_STOP  # 91: STOP/HOLD (Hybrid: 180=Jog Naik, 179=Jog Turun, 0/90=Posisi AUTO)
         self.current_camera = 90   # Sudut Servo Kamera (0 - 180, default 90 netral)
         self.battery_v = 12.0
@@ -137,7 +167,10 @@ class RobotAPI:
         self.pose_yaw = 0.0
         self.wheel_radius = 0.033        # meter (~66mm diameter)
         self.wheel_base = 0.260          # meter (26 cm - sesuai WHEEL_BASE program_dimas & URDF)
-        self.ticks_per_rev = 360.0       # resolusi encoder
+        self.ticks_per_rev = 234.0       # JGA25-370 12V ~280-300 RPM (11 PPR x 21.3 gearbox, mode 1x RISING)
+        self.enc_l = 0
+        self.enc_r = 0
+        self.has_encoder_data = False
         self._last_enc_l = None
         self._last_enc_r = None
         self._last_odom_ts = time.time()
@@ -177,16 +210,19 @@ class RobotAPI:
         Hitung integrasi dead reckoning dari akumulasi tick encoder (roda kiri & kanan).
         Sangat ringan dan tahan fluktuasi Wi-Fi karena berbasis total tick count.
         """
+        self.enc_l = int(enc_l)
+        self.enc_r = int(enc_r)
+        self.has_encoder_data = True
         if self._last_enc_l is None or self._last_enc_r is None:
-            self._last_enc_l = enc_l
-            self._last_enc_r = enc_r
+            self._last_enc_l = self.enc_l
+            self._last_enc_r = self.enc_r
             self._last_odom_ts = time.time()
             return
 
-        d_ticks_l = enc_l - self._last_enc_l
-        d_ticks_r = enc_r - self._last_enc_r
-        self._last_enc_l = enc_l
-        self._last_enc_r = enc_r
+        d_ticks_l = self.enc_l - self._last_enc_l
+        d_ticks_r = self.enc_r - self._last_enc_r
+        self._last_enc_l = self.enc_l
+        self._last_enc_r = self.enc_r
 
         # Jarak tempuh masing-masing roda dalam meter
         dist_per_tick = (2.0 * np.pi * self.wheel_radius) / self.ticks_per_rev
@@ -204,11 +240,29 @@ class RobotAPI:
         self.pose_yaw = (self.pose_yaw + dtheta + np.pi) % (2.0 * np.pi) - np.pi
         self._last_odom_ts = time.time()
 
+    def update_cmd_odometry(self, lin, ang, dt):
+        """Fallback estimasi odometri dari perintah (lin, ang) bila encoder fisik belum mengirim data."""
+        if self.has_encoder_data or self.use_ros or dt <= 0.0 or dt > 0.25:
+            return
+        ds = float(lin) * dt
+        # Konvensi fisik: ang > 0 belok kanan (yaw berkurang), ang < 0 belok kiri (yaw bertambah)
+        dtheta = -float(ang) * dt
+        mid_theta = self.pose_yaw + (dtheta / 2.0)
+        self.pose_x += ds * np.cos(mid_theta)
+        self.pose_y += ds * np.sin(mid_theta)
+        self.pose_yaw = (self.pose_yaw + dtheta + np.pi) % (2.0 * np.pi) - np.pi
+        self._last_odom_ts = time.time()
+
     def reset_odometry(self, x=0.0, y=0.0, yaw=0.0):
-        """Reset pose odometri ke titik awal / home."""
+        """Reset pose odometri & counter encoder ke titik awal / Home (0, 0)."""
         self.pose_x = float(x)
         self.pose_y = float(y)
         self.pose_yaw = float(yaw)
+        self.enc_l = 0
+        self.enc_r = 0
+        self._last_enc_l = None
+        self._last_enc_r = None
+        self._send_udp_esp({"cmd": "reset_odom"})
 
     def move(self, linear_x, angular_z):
         """Mengirimkan instruksi kecepatan maju/mundur (linear_x) dan belok (angular_z)."""
@@ -239,9 +293,9 @@ class RobotAPI:
         self.move(self.current_linear_x, self.current_angular_z)
 
     def set_gripper(self, angle_or_state):
-        """Mengatur posisi servo gripper (Jepit/Buka)."""
+        """Mengatur posisi servo gripper (Fisik robot: 0° = JEPIT/CLOSE, 90° = BUKA/OPEN)."""
         if isinstance(angle_or_state, str):
-            angle = 90 if angle_or_state.upper() in ["CLOSE", "GRAB", "JEPIT"] else 0
+            angle = GRIP_CLOSE_ANGLE if angle_or_state.upper() in ["CLOSE", "GRAB", "JEPIT"] else GRIP_OPEN_ANGLE
         else:
             angle = int(angle_or_state)
 
@@ -250,7 +304,7 @@ class RobotAPI:
         if self.use_ros and self.servo_pub is not None:
             self.servo_pub.publish(Int32(data=self.current_gripper))
             if self.vacuum_pub is not None:
-                is_closed = self.current_gripper > 45
+                is_closed = self.current_gripper <= 45
                 self.vacuum_pub.publish(Bool(data=is_closed))
 
         self.move(self.current_linear_x, self.current_angular_z)
@@ -339,6 +393,7 @@ class Controller:
         self._cam_f = float(getattr(self.robot, "current_camera", 90))
         self._cam_ts = time.time()
         self._auto_cam_ts = time.time()
+        self._cam_settle_until = 0.0          # Jeda settle setelah kamera turun 15°
         self._pending_lock = None             # (nx, ny) ternormalisasi 0..1
         self._pickup_idx = -1
         self._pickup_next = 0.0
@@ -350,16 +405,35 @@ class Controller:
         self.link_ok = False
         self.source_name = "-"
 
-        # State pelacakan memori arah target (search sweep jika target keluar layar)
+        # State pelacakan memori target (untuk diam 0.3s, auto re-lock, & sweep pelan)
         self._last_seen_norm_x = 0.0
+        self._last_seen_cx = 160.0
+        self._last_seen_cy = 120.0
+        self._lost_at = 0.0
+        self._lost_from_phase = "IDLE"
+        self._lost_bottom_handled = False
+        self._search_start_cam = 90.0
         self._search_until = 0.0
 
-        # State PID tracking (reset otomatis saat target baru / lepas / ganti mode)
+        # State PID tracking & slew-rate limiter (reset otomatis saat target baru / lepas / ganti mode)
         self._pid_integral = 0.0
         self._pid_prev_err = None
         self._pid_d_filt = 0.0
         self._pid_last_ts = time.time()
         self._pid_terms = (0.0, 0.0, 0.0, 0.0)  # (P, I, D, out)
+        self._prev_ang_cmd = 0.0
+        self._prev_ang_ts = time.time()
+        self._was_stopped = True
+        self._kickstart_until = 0.0
+        self._grip_ready_since = 0.0
+        self._grip_opened_for_target = False
+        self._grip_open_backup_until = 0.0
+
+        # Plot jejak (trajectory) & navigasi pulang ke Base
+        self._trail = [[0.0, 0.0, "IDLE"]]
+        self._pickup_points = []
+        self._return_started = 0.0
+        self._return_turn_sign = 1.0
 
         self._load_settings()
 
@@ -389,11 +463,15 @@ class Controller:
             pass
 
     def _reset_pid_state(self):
+        now = time.time()
         self._pid_integral = 0.0
         self._pid_prev_err = None
         self._pid_d_filt = 0.0
-        self._pid_last_ts = time.time()
+        self._pid_last_ts = now
         self._pid_terms = (0.0, 0.0, 0.0, 0.0)
+        self._prev_ang_cmd = 0.0
+        self._prev_ang_ts = now
+        self._grip_ready_since = 0.0
 
     def get_pid(self):
         with self._lock:
@@ -432,11 +510,20 @@ class Controller:
     def set_keys(self, codes):
         """Daftar kode tombol gerak yang SEDANG ditahan (heartbeat dari browser)."""
         with self._lock:
+            prev_held = self._held
             self._held = {MOVE_KEYS[c] for c in codes if c in MOVE_KEYS}
-            self._held_ts = time.time()
-            if (self._held & {"fwd", "back", "left", "right"}) and self.mode == "AUTO":
+            now = time.time()
+            self._held_ts = now
+            if (self._held & {"fwd", "back", "left", "right", "cam_up", "cam_down"}) and self.mode == "AUTO":
                 self._set_mode("MANUAL", "Override manual")
             self._sync_held_lift(send_now=True)
+            # Respons instan saat Q/E baru ditekan atau diklik singkat (tanpa menunggu frame kamera berikutnya)
+            cam_pressed = (self._held & {"cam_up", "cam_down"}) - prev_held
+            if cam_pressed:
+                step = (5.0 if "cam_up" in cam_pressed else 0.0) - (5.0 if "cam_down" in cam_pressed else 0.0)
+                self._cam_f = _clamp(self._cam_f + step, 0.0, 180.0)
+                self._cam_ts = now
+                self.robot.set_camera(int(round(self._cam_f)))
 
     def press_gui(self, direction):
         """Untuk jendela OpenCV GUI."""
@@ -514,6 +601,24 @@ class Controller:
             elif name == "crosshair_nudge":
                 self.set_crosshair({"dx": self.crosshair["dx"] + int(value[0]),
                                     "dy": self.crosshair["dy"] + int(value[1])})
+            elif name == "reset_odom":
+                self.robot.reset_odometry(0.0, 0.0, 0.0)
+                self._trail = [[0.0, 0.0, self.phase]]
+                self._pickup_points = []
+                self._event("Home diset (0, 0)")
+            elif name == "return_base":
+                self._cancel_pickup()
+                if self.vision:
+                    self.vision.reset_tracker()
+                self._reset_pid_state()
+                self.mode = "AUTO"
+                self._cam_f = float(CAM_AUTO_MAX_DEG)
+                self.robot.set_camera(int(CAM_AUTO_MAX_DEG))
+                self._cam_settle_until = time.time() + 0.50
+                self._return_started = time.time()
+                self._return_turn_sign = self._best_turn_sign_to_home()
+                self.phase = "RETURN_BASE"
+                self._event("Mode Cari Base (cam 90°)")
             else:
                 return False
             return True
@@ -529,6 +634,10 @@ class Controller:
         self.mode = "MANUAL"
         self.phase = "IDLE"
         self._cmd = (0.0, 0.0)
+        self._cam_settle_until = 0.0
+        self._grip_open_backup_until = 0.0
+        self._grip_opened_for_target = False
+        self._search_until = 0.0
         self._lift_jogging = False
         self.robot.current_lift = LIFT_JOG_STOP
         self.robot.stop()
@@ -541,6 +650,10 @@ class Controller:
             self.vision.reset_tracker()
         self._pending_lock = None
         self._cmd = (0.0, 0.0)
+        self._cam_settle_until = 0.0
+        self._grip_open_backup_until = 0.0
+        self._grip_opened_for_target = False
+        self._search_until = 0.0
         self._lift_jogging = False
         self.robot.current_lift = LIFT_JOG_STOP
         self.robot.current_camera = int(CAM_AUTO_MAX_DEG)
@@ -653,11 +766,23 @@ class Controller:
                     self.vision.reset_tracker()
                 self._pickup_idx = -1
                 self._lift_jogging = False
+                self._grip_opened_for_target = False
+                # Catat titik pickup pada minimap & langsung masuk mode pulang cari Base (cam 90°)
+                col = self.vision.active_color if self.vision else "RED"
+                self._pickup_points.append([
+                    round(float(self.robot.pose_x), 3),
+                    round(float(self.robot.pose_y), 3),
+                    col,
+                ])
+                self._pickup_points = self._pickup_points[-20:]
                 self.robot.set_camera(int(CAM_AUTO_MAX_DEG))
                 self._cam_f = float(CAM_AUTO_MAX_DEG)
+                self._cam_settle_until = now + 0.60
+                self._return_started = now
+                self._return_turn_sign = self._best_turn_sign_to_home()
                 self._reset_pid_state()
-                self.phase = "FOLLOWING"
-                self._event("Pickup selesai")
+                self.phase = "RETURN_BASE"
+                self._event("Pickup OK -> cari Base 90°")
                 return 0.0, 0.0
             action, delay = PICKUP_STEPS[self._pickup_idx]
             if action == "stop":
@@ -666,17 +791,28 @@ class Controller:
                 self.robot.set_lift("DOWN")
             elif action == "grip_close":
                 self.robot.set_gripper("CLOSE")
+                self._event("Gripper JEPIT (0°)")
+                print(f"[PICKUP] Eksekusi grip_close -> grip={GRIP_CLOSE_ANGLE}")
             elif action == "lift_up":
                 self.robot.set_lift("UP")
+                self._event("Lift NAIK (90°)")
+                print("[PICKUP] Eksekusi lift_up -> lift=90")
             elif action == "lift_stop":
                 self.robot.set_lift("STOP")
             self._pickup_next = now + delay
         return 0.0, 0.0
 
-    def _compute_pid_angular(self, err, now, max_out, scale=1.0):
-        """Hitung kecepatan belok (rad/s) berbasis PID dengan anti-windup dan filter D."""
+    def _compute_pid_angular(self, raw_norm_x, now, max_out, scale=1.0):
+        """Hitung kecepatan belok (rad/s) berbasis PID murni + deadband halus + slew-rate limiter."""
         dt = _clamp(now - self._pid_last_ts, 0.005, 0.2)
         self._pid_last_ts = now
+
+        # Deadband kontinu di tengah frame agar robot jalan lurus tanpa zigzag
+        if abs(raw_norm_x) <= STEER_DEADBAND_NORM:
+            err = 0.0
+        else:
+            sign = 1.0 if raw_norm_x > 0 else -1.0
+            err = sign * (abs(raw_norm_x) - STEER_DEADBAND_NORM) / (1.0 - STEER_DEADBAND_NORM)
 
         kp = float(self.pid["kp"]) * scale
         ki = float(self.pid["ki"]) * scale
@@ -690,7 +826,7 @@ class Controller:
                 max_int = i_max / ki
                 self._pid_integral = _clamp(self._pid_integral + err * dt, -max_int, max_int)
             else:
-                self._pid_integral *= 0.95
+                self._pid_integral *= 0.90
         else:
             self._pid_integral = 0.0
         i_term = ki * self._pid_integral
@@ -700,129 +836,372 @@ class Controller:
         else:
             d_raw = (err - self._pid_prev_err) / dt
         self._pid_prev_err = err
-        self._pid_d_filt = 0.35 * d_raw + 0.65 * self._pid_d_filt
+        self._pid_d_filt = 0.30 * d_raw + 0.70 * self._pid_d_filt
         d_term = kd * self._pid_d_filt
 
-        out = float(np.clip(p_term + i_term + d_term, -max_out, max_out))
+        raw_out = float(np.clip(p_term + i_term + d_term, -max_out, max_out))
+
+        # Slew-rate limiter: cegah lonjakan belok mendadak antar frame
+        dt_slew = _clamp(now - self._prev_ang_ts, 0.005, 0.2)
+        self._prev_ang_ts = now
+        max_delta = ANG_SLEW_RATE * dt_slew
+        out = float(_clamp(raw_out, self._prev_ang_cmd - max_delta, self._prev_ang_cmd + max_delta))
+        self._prev_ang_cmd = out
+
         self._pid_terms = (round(p_term, 3), round(i_term, 3), round(d_term, 3), round(out, 3))
         return out
 
-    def _update_auto_camera(self, v, now):
-        """Turunkan kamera secara mulus mengikuti objek yang tenggelam hingga 30 derajat."""
-        dt = min(max(now - self._auto_cam_ts, 0.0), 0.15)
-        self._auto_cam_ts = now
-        if not v.get("tracking") or dt <= 0.0:
+    def _step_camera_down(self, now, reason=None):
+        """Turunkan kamera 1 tahap (15°) menuju CAM_AUTO_MIN_DEG (15°) dan beri jeda settle."""
+        if self._cam_f > CAM_AUTO_MIN_DEG + 1.0:
+            self._cam_f = max(CAM_AUTO_MIN_DEG, self._cam_f - CAM_AUTO_STEP_DEG)
+            self.robot.current_camera = int(round(self._cam_f))
+            self._cam_settle_until = now + CAM_STEP_SETTLE_SEC
+            self._reset_pid_state()
+            self._event(reason or f"Kamera turun 15° -> {self.robot.current_camera}°")
+            return True
+        return False
+
+    def _try_auto_relock(self, frame, v, now):
+        """Auto re-lock ke kandidat warna terdekat jika target baru hilang/setelah kamera turun."""
+        if not self.vision or self.mode != "AUTO" or self.phase != "SEARCHING":
+            return False
+        if v.get("tracking") or now < self._cam_settle_until or now >= self._search_until:
+            return False
+        candidates = v.get("detected_targets") or []
+        if not candidates:
+            return False
+
+        frame_w = float(v.get("frame_w", frame.shape[1]) or frame.shape[1])
+        last_cx = self._last_seen_cx
+        last_cy = self._last_seen_cy
+        # Prioritaskan kandidat yang dekat secara horizontal (karena Y naik saat kamera turun 15°)
+        best = min(
+            candidates,
+            key=lambda t: abs(t["center"][0] - last_cx) + 0.45 * abs(t["center"][1] - last_cy)
+        )
+        # Saat masih fase diam (0.3s awal), hindari melompat ke kubus lain yang sangat jauh di sisi berlawanan
+        sweeping = (now - self._lost_at) >= LOST_PAUSE_SEC
+        if not sweeping and len(candidates) > 1 and abs(best["center"][0] - last_cx) > frame_w * 0.55:
+            return False
+
+        if self.vision.lock_target_bbox(frame, best["bbox"]):
+            self._reset_pid_state()
+            self._search_until = 0.0
+            self._was_stopped = True
+            self.phase = "FOLLOWING"
+            self._event("Auto re-lock target")
+            return True
+        return False
+
+    def _apply_kickstart(self, lin, now):
+        """Beri dorongan awal singkat saat mulai maju dari posisi diam agar tidak macet."""
+        if lin <= 0.0:
+            self._was_stopped = True
+            return 0.0
+        if self._was_stopped:
+            self._was_stopped = False
+            self._kickstart_until = now + AUTO_KICKSTART_SEC
+        if now < self._kickstart_until:
+            return float(max(lin, AUTO_KICKSTART_LIN * self.speed_scale))
+        return lin
+
+    def _best_turn_sign_to_home(self):
+        """Hitung arah putar tercepat (+1 kanan / -1 kiri) menuju Home (0,0) berbasis odometri."""
+        px = float(getattr(self.robot, "pose_x", 0.0))
+        py = float(getattr(self.robot, "pose_y", 0.0))
+        yaw = float(getattr(self.robot, "pose_yaw", 0.0))
+        if np.hypot(px, py) < 0.12:
+            return 1.0
+        target_yaw = float(np.arctan2(-py, -px))
+        err = (target_yaw - yaw + np.pi) % (2.0 * np.pi) - np.pi
+        # Konvensi fisik: ang > 0 = kanan (yaw turun), ang < 0 = kiri (yaw naik)
+        return 1.0 if err < 0.0 else -1.0
+
+    def _record_trail(self):
+        """Simpan jejak (x, y) tiap robot bergeser >= 3 cm untuk minimap HMI."""
+        px = round(float(getattr(self.robot, "pose_x", 0.0)), 3)
+        py = round(float(getattr(self.robot, "pose_y", 0.0)), 3)
+        if not self._trail:
+            self._trail.append([px, py, self.phase])
             return
+        lx, ly = self._trail[-1][0], self._trail[-1][1]
+        if np.hypot(px - lx, py - ly) >= 0.03:
+            self._trail.append([px, py, self.phase])
+            if len(self._trail) > 600:
+                self._trail = self._trail[-600:]
 
-        frame_h = float(v.get("frame_h", 240) or 240)
-        error_y = float(v.get("error_y", 0.0))
-        norm_y = float(np.clip(error_y / (frame_h / 2.0), -1.0, 1.0))
-        cam_kp = float(self.pid.get("cam_kp", PID_DEFAULT["cam_kp"]))
+    def _return_base_command(self, v, now):
+        """
+        Mode Pulang ke Base (CAM 90°):
+        - Jika Base warna mendatar belum terlihat -> putar pelan ke arah Home berbasis odometri
+        - Jika Base mendatar terlihat -> visual servoing PID menuju Base, lalu berhenti aman (AT_BASE)
+        """
+        self._cam_f = float(CAM_AUTO_MAX_DEG)
+        self.robot.current_camera = int(CAM_AUTO_MAX_DEG)
 
-        if norm_y > CAM_AUTO_DEADZONE_Y:
-            rate = min(CAM_AUTO_MAX_DPS, cam_kp * (norm_y - CAM_AUTO_DEADZONE_Y))
-            self._cam_f = max(CAM_AUTO_MIN_DEG, self._cam_f - rate * dt)
-        elif norm_y < -0.35:
-            # Histeresis lebar: naik pelan hanya jika objek sangat tinggi ke tepi atas frame
-            rate = min(CAM_AUTO_MAX_DPS * 0.5, cam_kp * 0.5 * (-0.35 - norm_y))
-            self._cam_f = min(CAM_AUTO_MAX_DEG, self._cam_f + rate * dt)
+        if now < self._cam_settle_until:
+            self._was_stopped = True
+            return 0.0, 0.0
 
-        self.robot.current_camera = int(round(_clamp(self._cam_f, 0.0, 180.0)))
+        if v.get("base_found") and v.get("base_bbox"):
+            bx, by, bw, bh = v["base_bbox"]
+            frame_h = float(v.get("frame_h", 240) or 240)
+            base_area = float(v.get("base_area_ratio", 0.0))
+            base_norm_x = float(v.get("base_norm_x", 0.0))
+            # Syarat sudah sampai di depan / tepi Base (siap drop oleh pilot)
+            if base_area >= 0.18 and (by + bh) >= (frame_h * 0.85):
+                self._reset_pid_state()
+                self._was_stopped = True
+                self.phase = "AT_BASE"
+                self._event("Sampai di Base! Siap drop")
+                print("[RETURN-BASE] Robot sampai di Base! Berhenti aman siap drop.")
+                return 0.0, 0.0
+
+            lin = self._apply_kickstart(float(0.24 * self.speed_scale), now)
+            ang = self._compute_pid_angular(base_norm_x, now, max_out=1.0, scale=0.85)
+            return lin, ang
+
+        # Base belum terlihat -> berputar pelan menuju arah Home/Base (maks 12 detik)
+        self._reset_pid_state()
+        self._was_stopped = True
+        if (now - self._return_started) < 12.0:
+            return 0.0, float(self._return_turn_sign * SEARCH_SWEEP_ANG * self.speed_scale)
+        self._event("Timeout cari Base -> STOP")
+        return 0.0, 0.0
 
     def _auto_command(self, v, now):
         if self.phase == "PICKUP" and self._pickup_idx >= -1:
+            self._was_stopped = True
             return self._run_pickup(now)
+
+        if self.phase == "RETURN_BASE":
+            return self._return_base_command(v, now)
+
+        if self.phase == "AT_BASE":
+            self._was_stopped = True
+            return 0.0, 0.0
+
+        # Jika sedang mundur singkat untuk memberi ruang gripper terbuka bebas dari kubus
+        if now < self._grip_open_backup_until:
+            self._prev_ang_cmd = 0.0
+            self._was_stopped = True
+            return float(SEARCH_BACKUP_LIN * self.speed_scale), 0.0
+
+        # Jika kamera baru saja turun 15°, tahan roda diam sebentar sampai servo & frame stabil
+        if now < self._cam_settle_until:
+            self._prev_ang_cmd = 0.0
+            self._was_stopped = True
+            return 0.0, 0.0
+
+        cam_at_bottom = self._cam_f <= (CAM_AUTO_MIN_DEG + 1.5)
 
         # 1. JIKA TARGET SEDANG TERKUNCI (TRACKING AKTIF)
         if v.get("tracking"):
-            norm_x = v["norm_x"]
-            vel_x = v.get("vel_x", 0.0)
-            frame_w = v.get("frame_w", 320)
-            frame_h = v.get("frame_h", 240)
-            target_cy = v.get("target_cy", frame_h // 2)
+            norm_x = float(v["norm_x"])
+            frame_w = float(v.get("frame_w", 320) or 320)
+            frame_h = float(v.get("frame_h", 240) or 240)
+            target_cx = float(v.get("target_cx", frame_w / 2.0))
+            target_cy = float(v.get("target_cy", frame_h / 2.0))
             bbox = v.get("bbox") or (0, 0, 10, 10)
             bx, by, bw, bh = bbox
             y_bottom = by + bh
             y_top = by
 
-            # Auto-tilt kamera mulus turun mengikuti objek yang tenggelam hingga 30°
-            self._update_auto_camera(v, now)
-
-            # LEAD-PURSUIT: Hitung prediksi posisi masa depan (antisipasi gerakan target)
-            lead_time = 0.20 # detik antisipasi
-            pred_offset_x = (vel_x * lead_time) / (frame_w / 2.0)
-            norm_x_lead = float(np.clip(norm_x + pred_offset_x, -1.0, 1.0))
-
-            self._last_seen_norm_x = norm_x_lead
+            self._last_seen_norm_x = norm_x
+            self._last_seen_cx = target_cx
             self._last_seen_cy = target_cy
-            self._last_vel_x = vel_x
+            self._lost_bottom_handled = False
             self._search_until = 0.0          # Reset waktu pencarian
         else:
             # 2. JIKA TARGET HILANG / TERGELINCIR DARI FRAME:
-            # Cek fail-safe jika target baru saja tenggelam masuk ke blind-spot jepitan
             self._reset_pid_state()
-            self._auto_cam_ts = now
-            last_cy = getattr(self, "_last_seen_cy", 0)
-            if getattr(self, "phase", "") in ("INTAKE", "FOLLOWING", "DRIVING") and last_cy > (v.get("frame_h", 240) * 0.72):
-                self._event("Target tenggelam ke gripper -> pickup")
-                print("[AUTO-GRIP] Target masuk blind spot jepitan! Eksekusi jepit dan angkat...")
+            self._was_stopped = True
+            frame_h = float(v.get("frame_h", 240) or 240)
+            last_cy = getattr(self, "_last_seen_cy", 0.0)
+            from_track = self._lost_from_phase in ("INTAKE", "FOLLOWING", "DRIVING")
+
+            # Jika objek hilang di bagian bawah TAPI kamera belum sampai 25° -> turunkan kamera 1x saja!
+            # (Dicegah berulang agar tidak bentrok dengan scan kamera SEARCHING / dangak-nunduk!)
+            if from_track and not self._lost_bottom_handled and last_cy > (frame_h * 0.65) and not cam_at_bottom:
+                self._lost_bottom_handled = True
+                if self._step_camera_down(now, f"Objek bawah -> kamera {int(max(CAM_AUTO_MIN_DEG, self._cam_f - CAM_AUTO_STEP_DEG))}°"):
+                    self._lost_at = now + CAM_STEP_SETTLE_SEC
+                    self._search_start_cam = self._cam_f
+                    self._search_until = now + CAM_STEP_SETTLE_SEC + SEARCH_DURATION_SEC
+                    self.phase = "SEARCHING"
+                    return 0.0, 0.0
+
+            # Fail-safe blind-spot PICKUP hanya aktif jika kamera SUDAH di 25° dan baru saja hilang (bukan saat search lama)
+            if from_track and not self._lost_bottom_handled and cam_at_bottom and last_cy > (frame_h * 0.72):
+                self._lost_bottom_handled = True
+                self._event("Target di gripper (cam 25°) -> pickup")
+                print("[AUTO-GRIP] Target masuk blind spot jepitan (kamera 25°)! Eksekusi jepit dan angkat...")
                 self.phase = "PICKUP"
                 self._pickup_idx = -1
                 self._pickup_next = now
                 return 0.0, 0.0
 
-            if self.phase in ("FOLLOWING", "ALIGNING", "DRIVING", "INTAKE", "SEARCHING") and now < self._search_until:
-                self.phase = "SEARCHING"
-                # Target di kanan -> ang > 0, Target di kiri -> ang < 0 (sesuai konvensi fisik robot)
-                turn_sign = 1.0 if getattr(self, "_last_seen_norm_x", 0.0) > 0 else -1.0
-                # Beri dorongan maju pelan agar roda tidak terkunci static friction saat sweeping
-                lin_sweep = 0.06 * self.speed_scale
-                ang_sweep = float(turn_sign * 1.5 * self.speed_scale)
-                return lin_sweep, ang_sweep
-
             self.phase = "SEARCHING"
+            elapsed_lost = now - self._lost_at
+            # Fase 0 (0 - 0.3s): diam tenang dulu agar tidak membanting saat flicker 1-2 frame
+            if elapsed_lost < LOST_PAUSE_SEC:
+                return 0.0, 0.0
+
+            if now >= self._search_until:
+                return 0.0, 0.0
+
+            # Tandai handled agar tidak memicu ulang "Objek bawah" saat kamera naik-turun di SEARCHING
+            self._lost_bottom_handled = True
+
+            t_s = elapsed_lost - LOST_PAUSE_SEC
+            first_sign = 1.0 if self._last_seen_norm_x >= 0.0 else -1.0
+            skip_tilt = abs(self._last_seen_norm_x) > SEARCH_EDGE_NORM_X
+            t_tilt_end = 0.0 if skip_tilt else SEARCH_TILT_SEC
+            t_lr1_end = t_tilt_end + SEARCH_LEG1_SEC
+            t_lr2_end = t_lr1_end + SEARCH_LEG2_SEC
+            t_back_end = t_lr2_end + SEARCH_BACKUP_SEC
+            t_post1_end = t_back_end + 1.40
+
+            # Fase 1: Scan kamera naik-turun di tempat (atas -> bawah)
+            if t_s < t_tilt_end:
+                if t_s < (SEARCH_TILT_SEC * 0.5):
+                    cam_target = min(CAM_AUTO_MAX_DEG, max(75.0, self._search_start_cam + 25.0))
+                else:
+                    cam_target = max(CAM_AUTO_MIN_DEG, min(45.0, self._search_start_cam - 25.0))
+                self._cam_f = cam_target
+                self.robot.current_camera = int(round(cam_target))
+                return 0.0, 0.0
+
+            # Fase 2: Scan kiri-kanan (ke arah terakhir dulu, lalu balik arah ke sisi berlawanan)
+            if t_s < t_lr2_end:
+                cam_scan = 75.0 if last_cy < (frame_h * 0.55) else 55.0
+                self._cam_f = cam_scan
+                self.robot.current_camera = int(round(cam_scan))
+                turn_sign = first_sign if t_s < t_lr1_end else -first_sign
+                return 0.0, float(turn_sign * SEARCH_SWEEP_ANG * self.speed_scale)
+
+            # Fase 3 (opsi terakhir): Mundur pelan untuk memperluas sudut pandang kamera
+            if t_s < t_back_end:
+                self._cam_f = 60.0
+                self.robot.current_camera = 60
+                return float(SEARCH_BACKUP_LIN * self.speed_scale), 0.0
+
+            # Fase 4: Setelah mundur, scan ulang kanan-kiri sambil kamera atas (75°) & bawah (45°)
+            if t_s < t_post1_end:
+                self._cam_f = 75.0
+                self.robot.current_camera = 75
+                return 0.0, float(first_sign * SEARCH_SWEEP_ANG * self.speed_scale)
+            else:
+                self._cam_f = 45.0
+                self.robot.current_camera = 45
+                return 0.0, float(-first_sign * SEARCH_SWEEP_ANG * self.speed_scale)
+
+        # MANAJEMEN BUKA-TUTUP GRIPPER CERDAS (Fisik: 0° = TUTUP/JEPIT, 90° = BUKA):
+        # - Saat masih jauh (cam > 60°): tutup gripper (0°) agar objek lain di arena tidak tersangkut.
+        # - Saat sudah mendekat (cam <= 60° atau area >= 2.5%): buka gripper (90°) sebelum menyentuh kubus!
+        # - Jika kubus terlanjur sangat dekat (area >= 3.5% atau cam <= 45°) saat gripper masih tertutup,
+        #   mundur pelan 0.35s sambil membuka gripper agar tidak tertahan kubus!
+        frame_area = max(1.0, frame_w * frame_h)
+        area_ratio = float(bw * bh) / frame_area
+        near_for_open = (self._cam_f <= CAM_GRIP_OPEN_DEG + 1.0) or (area_ratio >= 0.025)
+        too_close_for_closed = (self._cam_f <= 46.0) or (area_ratio >= 0.035)
+
+        if not self._grip_opened_for_target:
+            if near_for_open:
+                was_closed = self.robot.current_gripper <= 45
+                self.robot.current_gripper = GRIP_OPEN_ANGLE
+                self._grip_opened_for_target = True
+                if was_closed and too_close_for_closed:
+                    # Kubus sudah terlalu dekat di depan capit tertutup -> mundur sebentar agar capit bebas buka!
+                    self._grip_open_backup_until = now + GRIP_OPEN_BACKUP_SEC
+                    self._cam_settle_until = max(self._cam_settle_until, now + GRIP_OPEN_BACKUP_SEC + 0.15)
+                    self._reset_pid_state()
+                    self._was_stopped = True
+                    self._event("Mundur singkat -> buka gripper")
+                    return float(SEARCH_BACKUP_LIN * self.speed_scale), 0.0
+                elif was_closed:
+                    # Jarak masih aman (~25-35 cm): jeda singkat agar servo gripper selesai membuka penuh
+                    self._cam_settle_until = max(self._cam_settle_until, now + 0.35)
+                    self._was_stopped = True
+                    self._event("Dekat objek -> buka gripper")
+                    return 0.0, 0.0
+            else:
+                # Masih jauh di perjalanan (cam > 60° & objek kecil): jaga gripper tertutup agar tidak menyangkut
+                if self.robot.current_gripper > 45:
+                    self.robot.current_gripper = GRIP_CLOSE_ANGLE
+
+        # CEK TILT KAMERA BERTAHAP 15° (90 -> 75 -> 60 -> 45 -> 30 -> 25):
+        # Turunkan kamera bila objek mendekati bawah frame ATAU kubus sudah cukup besar di separuh bawah
+        # agar kamera tidak nyangkut di 30°/45°/90° sebelum mencapai batas grip 25°!
+        near_bottom = (
+            (y_bottom >= frame_h - 18)
+            or (target_cy >= frame_h * 0.68)
+            or (area_ratio >= 0.038 and y_bottom >= frame_h * 0.38)
+        )
+        if near_bottom and not cam_at_bottom:
+            self._step_camera_down(now)
+            # Jika langkah turun ini mencapai <= 60°, langsung buka gripper bersamaan selama jeda settle 0.45s!
+            if not self._grip_opened_for_target and self._cam_f <= CAM_GRIP_OPEN_DEG + 1.0:
+                self.robot.current_gripper = GRIP_OPEN_ANGLE
+                self._grip_opened_for_target = True
+                self._event(f"Kamera {int(round(self._cam_f))}° -> buka gripper")
+            self._was_stopped = True
             return 0.0, 0.0
 
-        # CEK SYARAT GRIP / PICKUP:
-        # Syarat sesuai karakteristik kamera & gripper:
-        # Objek sudah di separuh bawah layar (target_cy > frame_h * 0.52)
+        # CEK SYARAT GRIP / PICKUP (WAJIB kamera sudah di 25°):
         in_lower_half = target_cy > (frame_h * 0.52)
-        # Objek tenggelam ke bawah: dasar bbox menyentuh dasar frame, cy sangat bawah, dan sisi atas sudah ikut turun
+        in_intake_zone = (target_cy > (frame_h * 0.65)) or cam_at_bottom
+        in_gripper_pocket = (
+            (area_ratio >= GRIP_AREA_RATIO)
+            and (y_bottom >= frame_h * GRIP_Y_BOTTOM_RATIO)
+            and (abs(norm_x) <= GRIP_MAX_NORM_X)
+        )
         sinking_at_bottom = (y_bottom >= frame_h - 4) and (target_cy >= frame_h * 0.75) and (y_top >= frame_h * 0.48)
 
-        if in_lower_half and sinking_at_bottom:
-            self._event("Target tercapai -> pickup")
-            print("[AUTO-GRIP] Target tenggelam di depan gripper! Eksekusi jepit dan angkat...")
-            self._reset_pid_state()
-            self.phase = "PICKUP"
-            self._pickup_idx = -1
-            self._pickup_next = now
+        if cam_at_bottom and (in_gripper_pocket or (in_lower_half and sinking_at_bottom)):
+            if self._grip_ready_since <= 0.0:
+                self._grip_ready_since = now
+            if (now - self._grip_ready_since) >= GRIP_CONFIRM_SEC or sinking_at_bottom:
+                self._event(f"Kubus di dalam capit (cam {int(round(self._cam_f))}°) -> pickup")
+                print(f"[AUTO-GRIP] Kubus terdeteksi di capit (cam {int(round(self._cam_f))}°, area={area_ratio*100:.1f}%)! Eksekusi jepit & angkat...")
+                self._reset_pid_state()
+                self._was_stopped = True
+                self.phase = "PICKUP"
+                self._pickup_idx = -1
+                self._pickup_next = now
+                return 0.0, 0.0
+            # Tahan pelan selama jeda konfirmasi 0.18s agar tidak mendorong kubus pergi
             return 0.0, 0.0
+        else:
+            self._grip_ready_since = 0.0
 
         # ==============================================================
-        # CONTINUOUS ARC STEERING + PID TRACKING
+        # CONTINUOUS ARC STEERING + PID TRACKING ANTI-ZIGZAG
+        # (Memakai norm_x murni tanpa lead_time agar tidak bentrok dengan Kd)
         # ==============================================================
 
-        if in_lower_half:
+        if in_intake_zone:
             # FASE INTAKE: Target sudah sangat dekat di depan sela capit
             self.phase = "INTAKE"
-            lin = float(0.14 * self.speed_scale)
-            ang = self._compute_pid_angular(norm_x_lead, now, max_out=1.2, scale=0.65)
+            lin = self._apply_kickstart(float(AUTO_INTAKE_LIN * self.speed_scale), now)
+            ang = self._compute_pid_angular(norm_x, now, max_out=0.95, scale=0.85)
             return lin, ang
 
-        # FASE FOLLOWING (Pursuit Kontinu - Melacak & Mengejar Realtime):
+        # FASE FOLLOWING (Pursuit Kontinu):
         self.phase = "FOLLOWING"
 
         # 1. Base Linear Speed berdasarkan perkiraan jarak (posisi Y target di frame):
         dist_ratio = max(0.0, float(frame_h - target_cy) / float(frame_h))
-        v_base = 0.14 + (0.22 * dist_ratio)
+        v_base = 0.24 + (0.18 * dist_ratio)
 
         # 2. Curvature Modulation:
-        steer_factor = max(0.40, 1.0 - 0.60 * abs(norm_x_lead))
-        lin = float(np.clip(v_base * steer_factor, 0.10, MAX_LINEAR)) * self.speed_scale
+        steer_factor = max(0.60, 1.0 - 0.45 * abs(norm_x))
+        lin = float(np.clip(v_base * steer_factor, AUTO_FOLLOW_MIN_LIN, MAX_LINEAR)) * self.speed_scale
+        lin = self._apply_kickstart(lin, now)
 
-        # 3. Angular Speed dengan PID Tracking (dapat di-tuning real-time di HMI):
-        ang = self._compute_pid_angular(norm_x_lead, now, max_out=2.0, scale=1.0)
+        # 3. Angular Speed dengan PID murni + slew-rate limiter (dapat di-tuning di HMI):
+        ang = self._compute_pid_angular(norm_x, now, max_out=1.2, scale=1.0)
 
         return lin, ang
 
@@ -844,6 +1223,15 @@ class Controller:
                     self._cancel_pickup()
                     self._reset_pid_state()
                     self._auto_cam_ts = now
+                    self._cam_settle_until = 0.0
+                    self._grip_open_backup_until = 0.0
+                    self._grip_opened_for_target = False
+                    self._search_until = 0.0
+                    self._last_seen_cx = float(nx * w)
+                    self._last_seen_cy = float(ny * h)
+                    # Jika kamera masih jauh (> 60°), tutup gripper (0°) saat mulai perjalanan agar objek lain tidak tersangkut
+                    if self._cam_f > CAM_GRIP_OPEN_DEG + 1.0:
+                        self.robot.current_gripper = GRIP_CLOSE_ANGLE
                     if self.mode != "AUTO":
                         self.mode = "AUTO"
                     self.phase = "FOLLOWING"
@@ -854,48 +1242,65 @@ class Controller:
             if self.vision:
                 frame_out, v = self.vision.process_frame(
                     frame, manual_mode=(self.mode == "MANUAL"),
-                    aim=self._aim(w, h), draw=self.draw_overlay)
+                    aim=self._aim(w, h), draw=self.draw_overlay,
+                    find_base=(self.mode == "AUTO" and self.phase in ("RETURN_BASE", "AT_BASE")))
             else:
                 frame_out, v = frame, {}
 
             if v.get("lost"):
                 self._event("TARGET LOST - SEARCHING")
                 self._reset_pid_state()
-                # Berikan jendela waktu 1.5 detik untuk memutar badan ke arah terakhir target
+                self._was_stopped = True
+                self._lost_at = now
+                self._lost_bottom_handled = False
+                self._search_start_cam = self._cam_f
+                if self.phase != "SEARCHING":
+                    self._lost_from_phase = self.phase
                 if self.mode == "AUTO":
-                    self._search_until = now + 1.5
+                    self._search_until = now + SEARCH_DURATION_SEC
                 else:
                     self.robot.stop()
 
                 if self.phase != "PICKUP":
                     self.phase = "SEARCHING" if self.mode == "AUTO" else "IDLE"
 
+            # Coba auto re-lock pada frame bersih jika sedang SEARCHING & kamera sudah stabil
+            relocked = self._try_auto_relock(frame, v, now)
+
             self._sync_held_lift(send_now=False)
 
             if self.mode == "MANUAL":
                 lin, ang = self._manual_command(now)
+            elif relocked:
+                lin, ang = 0.0, 0.0
             else:
                 lin, ang = self._auto_command(v, now)
 
             self._cmd = (lin, ang)
-            if self.phase != "PICKUP" or self.mode == "MANUAL":
-                self.robot.move(lin, ang)
+            # Kirim UDP terus tiap frame termasuk saat PICKUP agar perintah grip/lift tidak pernah hilang
+            self.robot.move(lin, ang)
 
             dt = now - self._last_t
             self._last_t = now
             if dt > 0:
                 self._fps = 0.9 * self._fps + 0.1 * (1.0 / dt) if self._fps else 1.0 / dt
+                # Fallback estimasi odometri jika encoder fisik belum mengirim data
+                self.robot.update_cmd_odometry(lin, ang, dt)
+            self._record_trail()
             self._last_vis = v
             return frame_out, self.telemetry()
 
     def idle(self):
-        """Dipanggil saat TIDAK ada frame baru: MANUAL tetap bisa jalan, AUTO berhenti aman."""
+        """Dipanggil saat TIDAK ada frame baru: MANUAL tetap bisa jalan saat tombol ditahan, tanpa spam UDP bila idle."""
         with self._lock:
             self._sync_held_lift(send_now=False)
             if self.mode == "MANUAL":
+                was_moving = (self._cmd != (0.0, 0.0)) or (self.robot.current_lift in (LIFT_JOG_UP, LIFT_JOG_DOWN))
                 lin, ang = self._manual_command(time.time())
                 self._cmd = (lin, ang)
-                self.robot.move(lin, ang)
+                # Hanya kirim UDP bila sedang ada tombol ditahan ATAU transisi berhenti (cegah proses zombie spam cam=90!)
+                if self._held or was_moving or (lin != 0.0 or ang != 0.0):
+                    self.robot.move(lin, ang)
                 return
             self._cmd = (0.0, 0.0)
             self._held = set()
@@ -917,6 +1322,11 @@ class Controller:
             now = time.time()
             targets = [{"id": t["id"], "bbox": list(t["bbox"])} for t in v.get("detected_targets", [])]
             bbox = list(v["bbox"]) if v.get("bbox") else None
+            base_bbox = list(v["base_bbox"]) if v.get("base_bbox") else None
+            fw = int(v.get("frame_w", 320))
+            fh = int(v.get("frame_h", 240))
+            area = int(v.get("target_area", 0))
+            area_ratio = round(float(area) / float(max(1, fw * fh)), 4)
             active_col = self.vision.active_color if self.vision else "RED"
             return {
                 "mode": self.mode,
@@ -927,11 +1337,15 @@ class Controller:
                 "norm_x": round(float(v.get("norm_x", 0.0)), 3),
                 "err_x": round(float(v.get("error_x", 0.0)), 1),
                 "err_y": round(float(v.get("error_y", 0.0)), 1),
-                "area": int(v.get("target_area", 0)),
+                "area": area,
+                "area_ratio": area_ratio,
                 "bbox": bbox,
+                "base_found": bool(v.get("base_found")),
+                "base_bbox": base_bbox,
+                "base_aspect": float(v.get("base_aspect", 0.0)),
                 "targets": targets,
                 "target_center": [round(float(v.get("target_cx", 0)), 1), round(float(v.get("target_cy", 0)), 1)],
-                "frame": [int(v.get("frame_w", 320)), int(v.get("frame_h", 240))],
+                "frame": [fw, fh],
                 "aim": list(v.get("aim", (160, 120))),
                 "lin": round(self._cmd[0], 2),
                 "ang": round(self._cmd[1], 2),
@@ -948,6 +1362,11 @@ class Controller:
                 "odom_x": round(float(getattr(self.robot, "pose_x", 0.0)), 3),
                 "odom_y": round(float(getattr(self.robot, "pose_y", 0.0)), 3),
                 "odom_deg": round(float(np.degrees(getattr(self.robot, "pose_yaw", 0.0))), 1),
+                "enc_l": int(getattr(self.robot, "enc_l", 0)),
+                "enc_r": int(getattr(self.robot, "enc_r", 0)),
+                "has_encoder": bool(getattr(self.robot, "has_encoder_data", False)),
+                "trail": self._trail[-250:],
+                "pickup_points": list(self._pickup_points),
                 "obj_vel_x": round(float(v.get("vel_x", 0.0)), 1),
                 "obj_vel_y": round(float(v.get("vel_y", 0.0)), 1),
                 "obj_speed": round(float(v.get("speed", 0.0)), 1),

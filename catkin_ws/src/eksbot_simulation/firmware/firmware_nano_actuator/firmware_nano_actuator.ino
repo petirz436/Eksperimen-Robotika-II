@@ -29,7 +29,7 @@
 // KONFIGURASI PIN & HARDWARE
 // ======================================================================
 #define SERVO_CAM_PIN 2    // Pin Servo Kamera
-#define CAM_RAMP_MS 18     // Jeda (ms) tiap 1 derajat gerak servo kamera
+#define CAM_RAMP_MS 10     // Jeda (ms) tiap 1 derajat gerak servo kamera (halus & responsif)
 #define SERVO_GRIP_L_PIN 3 // Pin Servo Gripper Kiri
 #define SERVO_GRIP_R_PIN 4 // Pin Servo Gripper Kanan
 #define SERVO_SAPU_PIN 5   // Pin Servo Penyapu
@@ -79,7 +79,8 @@ Servo servoGripR;
 int currentCamAngle = 90;                   // Posisi aktual servo kamera
 int targetCamAngle = 90;                    // Target posisi servo kamera
 int currentLiftAngle = LIFT_JOG_STOP_CODE;  // Default stop/hold di posisi awal
-int currentGripAngle = 0;                   // Default posisi terbuka
+int currentGripAngle = 0;                   // Default posisi tertutup
+int lastWrittenGrip = -1;                   // Cegah tulis ulang servo gripper jika tidak berubah
 
 char rxBuffer[64];
 uint8_t rxIndex = 0;
@@ -113,24 +114,41 @@ void applyActuators(int cam, int lift, int grip) {
     targetStepperPos = map(currentLiftAngle, 0, 180, 0, STEPPER_MAX_STEPS);
   }
 
-  // 3. Eksekusi Gripper Kiri & Kanan (gerak menjepit simetris)
-  int gripL = currentGripAngle;
-  int gripR = GRIP_R_INVERT ? (180 - currentGripAngle) : currentGripAngle;
-  servoGripL.write(gripL);
-  servoGripR.write(gripR);
+  // 3. Eksekusi Gripper Kiri & Kanan hanya bila nilai berubah (kurangi jitter Timer1)
+  if (currentGripAngle != lastWrittenGrip) {
+    lastWrittenGrip = currentGripAngle;
+    int gripL = currentGripAngle;
+    int gripR = GRIP_R_INVERT ? (180 - currentGripAngle) : currentGripAngle;
+    servoGripL.write(gripL);
+    servoGripR.write(gripR);
+  }
 }
 
 // ======================================================================
 // PARSING PERINTAH SERIAL
 // ======================================================================
 void parseCommand(char *cmd) {
-  // Format: "ACT:<cam>,<lift>,<grip>"
+  // Format: "ACT:<cam>,<lift>,<grip>,<sum>" (atau legacy 3-angka valid ketat)
   if (strncmp(cmd, "ACT:", 4) == 0) {
-    int cam = currentCamAngle;
-    int lift = currentLiftAngle;
-    int grip = currentGripAngle;
+    int cam = -1;
+    int lift = -1;
+    int grip = -1;
+    int chk = -1;
+    char extra = 0;
 
-    if (sscanf(cmd + 4, "%d,%d,%d", &cam, &lift, &grip) >= 1) {
+    int n = sscanf(cmd + 4, "%d,%d,%d,%d%c", &cam, &lift, &grip, &chk, &extra);
+    bool valid = false;
+    if (n == 4) {
+      // Validasi checksum (cegah paket korup akibat noise UART/EMI menggerakkan servo!)
+      valid = (cam >= 0 && cam <= 180 && lift >= 0 && lift <= 180 &&
+               grip >= 0 && grip <= 180 && (cam + lift + grip == chk));
+    } else if (n == 3) {
+      // Kompatibilitas format lama: wajib 3 angka lengkap dalam rentang valid
+      valid = (cam >= 0 && cam <= 180 && lift >= 0 && lift <= 180 &&
+               grip >= 0 && grip <= 180);
+    }
+
+    if (valid) {
       applyActuators(cam, lift, grip);
       lastCmdTime = millis();
       Serial.println(F("ACK:OK"));

@@ -230,37 +230,37 @@ def open_source(kind, esp_ip="192.168.4.1", esp_url=None, ros_topic="/camera/ima
 # Vision Engine (Filter Warna HSV + Kontur + CSRT Tracker)
 # ======================================================================
 class VisionEngine:
-    def __init__(self, deadzone=15, alpha=0.35, min_area=150):
+    def __init__(self, deadzone=15, alpha=0.35, min_area=35):
         self.deadzone = deadzone
         self.alpha = alpha
         self.min_area = min_area
 
-        # Preset HSV Color Ranges (R, G, B) - Toleran terhadap bayangan & pencahayaan arena
+        # Preset HSV Color Ranges (R, G, B, Y) - Toleran terhadap warna pudar & objek kecil dari jauh
         self.color_presets = {
             "RED": {
-                "lower1": np.array([0, 50, 50]),
+                "lower1": np.array([0, 35, 35]),
                 "upper1": np.array([10, 255, 255]),
-                "lower2": np.array([165, 50, 50]),
+                "lower2": np.array([165, 35, 35]),
                 "upper2": np.array([180, 255, 255]),
                 "color_bgr": (0, 0, 255)
             },
             "GREEN": {
-                "lower1": np.array([35, 45, 45]),
+                "lower1": np.array([35, 35, 35]),
                 "upper1": np.array([85, 255, 255]),
                 "lower2": None,
                 "upper2": None,
                 "color_bgr": (0, 255, 0)
             },
             "BLUE": {
-                "lower1": np.array([95, 50, 50]),
-                "upper1": np.array([130, 255, 255]),
+                "lower1": np.array([92, 35, 35]),
+                "upper1": np.array([132, 255, 255]),
                 "lower2": None,
                 "upper2": None,
                 "color_bgr": (255, 100, 0)
             },
             "YELLOW": {
-                "lower1": np.array([20, 70, 70]),
-                "upper1": np.array([35, 255, 255]),
+                "lower1": np.array([18, 50, 50]),
+                "upper1": np.array([36, 255, 255]),
                 "lower2": None,
                 "upper2": None,
                 "color_bgr": (0, 230, 255)
@@ -281,7 +281,10 @@ class VisionEngine:
         self.smooth_cx = None
         self.smooth_cy = None
         self.last_targets = []     # Kandidat kontur frame terakhir (untuk lock via klik)
-        self._kernel = np.ones((5, 5), np.uint8)
+        self._kernel = np.ones((3, 3), np.uint8)
+        self._kernel_close = np.ones((3, 3), np.uint8)
+        self._bad_color_frames = 0
+        self._last_reinit_ts = 0.0
 
         # ------------------------------------------------------------------
         # Estimasi Kecepatan & Arah Gerak Objek (Velocity & Trajectory Prediction)
@@ -375,6 +378,8 @@ class VisionEngine:
         self.pred_cy = None
         self.heading_deg = 0.0
         self.move_dir = "STILL"
+        self._bad_color_frames = 0
+        self._last_reinit_ts = 0.0
 
     # ------------------------------------------------------------------
     # Lock target
@@ -405,6 +410,8 @@ class VisionEngine:
             self.pred_cx = cx
             self.pred_cy = cy
             self.move_dir = "STILL"
+            self._bad_color_frames = 0
+            self._last_reinit_ts = time.time()
             print(f"[VISION] Target Bounding Box Locked: {(x, y, w, h)}")
             return True
         except Exception as e:
@@ -412,7 +419,7 @@ class VisionEngine:
             self.reset_tracker()
             return False
 
-    def lock_at_point(self, frame, px, py, roi=50):
+    def lock_at_point(self, frame, px, py, roi=28):
         """
         Lock target pada titik (px, py) piksel.
         1. Snap ke kontur warna yang mencakup klik (toleransi 15px).
@@ -451,11 +458,10 @@ class VisionEngine:
     # ------------------------------------------------------------------
     def _color_mask(self, frame):
         """
-        Fusi Simultan Matriks:
-        1. Mask warna HSV (lower1, upper1, lower2, upper2)
-        2. Deteksi tepi fisik (Canny) di-invert untuk memotong celah antar 2 balok yang menempel
-        3. Bitwise AND langsung antar layer mask dan not-edges
-        4. Pembersihan noise dengan morphology open
+        Mask warna HSV adaptif untuk blok jauh (kecil & pudar) sekaligus blok dekat (menempel):
+        1. Mask warna HSV + pembersihan ringan 3x3 (tidak menghapus blok kecil dari jauh).
+        2. Pemotongan celah Canny HANYA diterapkan pada blob besar (>= 400 px^2) agar dua kubus
+           yang menempel tetap terpisah tanpa menghapus kubus kecil di kejauhan.
         """
         preset = self.color_presets[self.active_color]
         hsv = cv.cvtColor(frame, cv.COLOR_BGR2HSV)
@@ -463,25 +469,108 @@ class VisionEngine:
         if preset["lower2"] is not None and preset["upper2"] is not None:
             mask = cv.bitwise_or(mask, cv.inRange(hsv, preset["lower2"], preset["upper2"]))
 
-        # 2. Deteksi celah / tepi fisik HANYA di area warna (Masked Canny)
-        # Ini mencegah garis tepi arena/lantai memotong objek dan jauh lebih hemat CPU
+        # Bersihkan noise titik tunggal tanpa menghapus blok kecil (6x6 - 12x12 px) dari jauh
+        base_mask = cv.morphologyEx(mask, cv.MORPH_OPEN, self._kernel)
+        base_mask = cv.morphologyEx(base_mask, cv.MORPH_CLOSE, self._kernel_close)
+
+        # Pisahkan kontur kecil (jauh) vs besar (dekat / berpotensi 2 balok menempel)
+        contours, _ = cv.findContours(base_mask, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE)
+        small_mask = np.zeros_like(base_mask)
+        large_mask = np.zeros_like(base_mask)
+        has_large = False
+        for c in contours:
+            area = cv.contourArea(c)
+            if area < self.min_area:
+                continue
+            if area >= 400:
+                cv.drawContours(large_mask, [c], -1, 255, -1)
+                has_large = True
+            else:
+                cv.drawContours(small_mask, [c], -1, 255, -1)
+
+        if not has_large:
+            return small_mask
+
+        # Canny edge split hanya pada kontur besar
         gray = cv.cvtColor(frame, cv.COLOR_BGR2GRAY)
-        masked_gray = cv.bitwise_and(gray, gray, mask=mask)
+        masked_gray = cv.bitwise_and(gray, gray, mask=large_mask)
         blurred_gray = cv.GaussianBlur(masked_gray, (3, 3), 0)
         edges = cv.Canny(blurred_gray, 40, 120)
+        edges_dilated = cv.dilate(edges, self._kernel, iterations=1)
+        split_large = cv.bitwise_and(large_mask, cv.bitwise_not(edges_dilated))
+        split_large = cv.morphologyEx(split_large, cv.MORPH_OPEN, self._kernel)
 
-        # Tebalkan sedikit garis pemotong celah
-        edge_kernel = np.ones((3, 3), np.uint8)
-        edges_dilated = cv.dilate(edges, edge_kernel, iterations=1)
+        return cv.bitwise_or(small_mask, split_large)
 
-        # 3. Operasi Bitwise Simultan: Potong garis celah fisik dari mask warna
-        split_mask = cv.bitwise_and(mask, cv.bitwise_not(edges_dilated))
+    def detect_base(self, frame, aim=None, color_name=None):
+        """
+        Mendeteksi Base tim yang lebar & mendatar (bukan mengotak seperti kubus).
+        Ciri Base dari kamera 90°:
+        - Warna sesuai HSV target aktif (tanpa Canny-split agar area lantai tidak terpotong)
+        - Aspect ratio w/h >= 1.65 (lebar & mendatar)
+        - Lebar >= 22% lebar frame dan luas >= 600 px^2 di zona lantai
+        """
+        frame_h, frame_w = frame.shape[:2]
+        aim_x, _ = (frame_w // 2, frame_h // 2) if aim is None else (int(aim[0]), int(aim[1]))
+        cname = (color_name or self.active_color).upper()
+        preset = self.color_presets.get(cname, self.color_presets[self.active_color])
 
-        # 4. Morphology open untuk membuang noise kecil dan memisahkan jembatan tipis
-        cleaned_mask = cv.morphologyEx(split_mask, cv.MORPH_OPEN, self._kernel)
-        return cleaned_mask
+        hsv = cv.cvtColor(frame, cv.COLOR_BGR2HSV)
+        mask = cv.inRange(hsv, preset["lower1"], preset["upper1"])
+        if preset["lower2"] is not None and preset["upper2"] is not None:
+            mask = cv.bitwise_or(mask, cv.inRange(hsv, preset["lower2"], preset["upper2"]))
 
-    def process_frame(self, frame, manual_mode=False, aim=None, draw=True):
+        k_close = np.ones((7, 7), np.uint8)
+        k_open = np.ones((5, 5), np.uint8)
+        mask = cv.morphologyEx(mask, cv.MORPH_CLOSE, k_close)
+        mask = cv.morphologyEx(mask, cv.MORPH_OPEN, k_open)
+
+        contours, _ = cv.findContours(mask, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE)
+        best = None
+        best_score = 0.0
+        for c in contours:
+            area = cv.contourArea(c)
+            if area < 600:
+                continue
+            x, y, w, h = cv.boundingRect(c)
+            aspect = float(w) / float(max(1, h))
+            # Filter wajib: lebar & mendatar (membedakan Base dari kubus kotak)
+            if aspect < 1.65 or w < (frame_w * 0.22) or (y + h) < (frame_h * 0.35):
+                continue
+            score = area * min(aspect, 4.0)
+            if score > best_score:
+                best_score = score
+                best = (x, y, w, h, area, aspect)
+
+        if best is None:
+            return {
+                "base_found": False,
+                "base_bbox": None,
+                "base_cx": aim_x,
+                "base_cy": frame_h // 2,
+                "base_norm_x": 0.0,
+                "base_area_ratio": 0.0,
+                "base_aspect": 0.0,
+            }
+
+        x, y, w, h, area, aspect = best
+        cx = x + w / 2.0
+        cy = y + h / 2.0
+        err_x = cx - aim_x
+        err_x_ctrl = 0.0 if abs(err_x) < self.deadzone else err_x
+        norm_x = float(np.clip(err_x_ctrl / (frame_w / 2.0), -1.0, 1.0))
+        area_ratio = float(w * h) / float(max(1, frame_w * frame_h))
+        return {
+            "base_found": True,
+            "base_bbox": (x, y, w, h),
+            "base_cx": round(cx, 1),
+            "base_cy": round(cy, 1),
+            "base_norm_x": round(norm_x, 3),
+            "base_area_ratio": round(area_ratio, 4),
+            "base_aspect": round(aspect, 2),
+        }
+
+    def process_frame(self, frame, manual_mode=False, aim=None, draw=True, find_base=False):
         """
         Memproses frame gambar.
         Param:
@@ -512,107 +601,207 @@ class VisionEngine:
             "frame_w": frame_w,
             "frame_h": frame_h,
             "aim": (aim_x, aim_y),
-            "detected_targets": []
+            "detected_targets": [],
+            "base_found": False,
+            "base_bbox": None,
+            "base_cx": aim_x,
+            "base_cy": aim_y,
+            "base_norm_x": 0.0,
+            "base_area_ratio": 0.0,
+            "base_aspect": 0.0,
         }
 
         if draw:
             cv.drawMarker(frame, (aim_x, aim_y), (255, 255, 255), cv.MARKER_CROSS, 20, 1)
 
-        # 1. TRACKING MODE (CSRT ACTIVE) - mask warna tidak diperlukan, dilewati agar hemat CPU
+        # 0. MODE DETEKSI BASE MENDATAR (saat pulang membawa kubus)
+        if find_base:
+            binfo = self.detect_base(frame, aim=(aim_x, aim_y))
+            result_data.update(binfo)
+            if draw and binfo["base_found"] and binfo["base_bbox"]:
+                bx, by, bw, bh = binfo["base_bbox"]
+                cv.rectangle(frame, (bx, by), (bx + bw, by + bh), (255, 255, 0), 2)
+                cv.putText(frame, f"BASE {self.active_color} ({binfo['base_aspect']}x)", (bx, max(16, by - 6)),
+                           cv.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 0), 2)
+            return frame, result_data
+
+        # 1. TRACKING MODE (HYBRID COLOR-GUIDED CSRT)
+        # Memverifikasi & menyinkronkan bbox CSRT dengan mask warna HSV aktif agar:
+        # - Bbox tidak mengecil saat mendekat
+        # - Tracker tidak melenceng ke objek/latar dengan warna yang salah
+        # - Jika CSRT gagal karena kubus polos membesar cepat, otomatis recover via kontur HSV
         if self.tracking and self.tracker is not None:
             success, bbox = self.tracker.update(frame)
-            if success:
-                x, y, w, h = [int(v) for v in bbox]
-                valid = (w > 5 and h > 5 and (x + w) > 5 and (y + h) > 5)
+            x, y, w, h = [int(v) for v in bbox] if success else (0, 0, 0, 0)
+            valid = success and (w > 4 and h > 4 and (x + w) > 4 and (y + h) > 4)
 
-                if valid:
-                    raw_cx = max(0, min(x + w / 2.0, float(frame_w)))
-                    raw_cy = max(0, min(y + h / 2.0, float(frame_h)))
+            now_trk = time.time()
+            color_mask = self._color_mask(frame)
+            contours, _ = cv.findContours(color_mask, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE)
 
-                    if self.smooth_cx is None:
-                        self.smooth_cx = raw_cx
-                    if self.smooth_cy is None:
-                        self.smooth_cy = raw_cy
+            # Jika CSRT gagal/hilang tapi kontur warna aktif masih ada di dekat posisi terakhir -> recover mulus!
+            if not valid and self.last_cx is not None and self.last_cy is not None:
+                best_rec = None
+                best_rec_dist = 70.0
+                for c in contours:
+                    if cv.contourArea(c) < self.min_area:
+                        continue
+                    cx_b, cy_b, cw_b, ch_b = cv.boundingRect(c)
+                    bcx = cx_b + cw_b / 2.0
+                    bcy = cy_b + ch_b / 2.0
+                    dist = float(np.hypot(bcx - self.last_cx, bcy - self.last_cy))
+                    if dist < best_rec_dist:
+                        best_rec_dist = dist
+                        best_rec = (cx_b, cy_b, cw_b, ch_b)
+                if best_rec is not None:
+                    x, y, w, h = best_rec
+                    valid = True
+                    self._bad_color_frames = 0
+                    try:
+                        new_trk = self.create_tracker()
+                        new_trk.init(frame, (x, y, w, h))
+                        self.tracker = new_trk
+                        self._last_reinit_ts = now_trk
+                    except Exception:
+                        pass
 
-                    # Exponential Moving Average (EMA) Smoothing
-                    self.smooth_cx = self.alpha * raw_cx + (1.0 - self.alpha) * self.smooth_cx
-                    self.smooth_cy = self.alpha * raw_cy + (1.0 - self.alpha) * self.smooth_cy
+            if valid:
+                x1 = max(0, min(x, frame_w - 1))
+                y1 = max(0, min(y, frame_h - 1))
+                x2 = max(x1 + 1, min(x + w, frame_w))
+                y2 = max(y1 + 1, min(y + h, frame_h))
+                roi_area = max(1, (x2 - x1) * (y2 - y1))
+                color_ratio = float(cv.countNonZero(color_mask[y1:y2, x1:x2])) / float(roi_area)
 
-                    # --- ESTIMASI KECEPATAN & ARAH GERAK OBJEK (VELOCITY & TRAJECTORY) ---
-                    now = time.time()
-                    if self.last_cx is not None and self.last_t is not None:
-                        dt = max(1e-3, now - self.last_t)
-                        # Instantaneous velocity (px/sec)
-                        inst_vx = (self.smooth_cx - self.last_cx) / dt
-                        inst_vy = (self.smooth_cy - self.last_cy) / dt
-                        # Filter dengan EMA agar stabil terhadap jitter kamera
-                        self.vel_x = 0.3 * inst_vx + 0.7 * self.vel_x
-                        self.vel_y = 0.3 * inst_vy + 0.7 * self.vel_y
-                    else:
-                        self.vel_x = 0.0
-                        self.vel_y = 0.0
+                # Cari kontur warna aktif yang beririsan / sangat dekat dengan bbox CSRT
+                csrt_cx = x + w / 2.0
+                csrt_cy = y + h / 2.0
+                margin = 18
+                best_box = None
+                best_score = 1e9
+                for c in contours:
+                    if cv.contourArea(c) < self.min_area:
+                        continue
+                    cx_b, cy_b, cw_b, ch_b = cv.boundingRect(c)
+                    overlaps = not (
+                        (cx_b + cw_b) < (x - margin) or cx_b > (x + w + margin) or
+                        (cy_b + ch_b) < (y - margin) or cy_b > (y + h + margin)
+                    )
+                    bcx = cx_b + cw_b / 2.0
+                    bcy = cy_b + ch_b / 2.0
+                    dist = float(np.hypot(bcx - csrt_cx, bcy - csrt_cy))
+                    if overlaps or dist <= max(36.0, max(w, h) * 0.9):
+                        if dist < best_score:
+                            best_score = dist
+                            best_box = (cx_b, cy_b, cw_b, ch_b)
 
-                    self.last_cx = self.smooth_cx
-                    self.last_cy = self.smooth_cy
-                    self.last_t = now
-                    self.speed = float(np.hypot(self.vel_x, self.vel_y))
-
-                    # Prediksi posisi objek 0.4 detik ke depan
-                    lookahead = 0.4
-                    self.pred_cx = float(np.clip(self.smooth_cx + self.vel_x * lookahead, 0, frame_w))
-                    self.pred_cy = float(np.clip(self.smooth_cy + self.vel_y * lookahead, 0, frame_h))
-
-                    # Tentukan arah gerak utama (move_dir) & sudut hadap vektor (heading_deg)
-                    if self.speed > 18.0: # threshold gerak nyata (> 18 px/s)
-                        self.heading_deg = float(np.degrees(np.arctan2(self.vel_y, self.vel_x)))
-                        if abs(self.vel_x) > abs(self.vel_y) * 1.2:
-                            self.move_dir = "RIGHT" if self.vel_x > 0 else "LEFT"
-                        elif abs(self.vel_y) > abs(self.vel_x) * 1.2:
-                            self.move_dir = "TOWARDS" if self.vel_y > 0 else "AWAY"
-                        else:
-                            horiz = "RIGHT" if self.vel_x > 0 else "LEFT"
-                            vert = "TOWARDS" if self.vel_y > 0 else "AWAY"
-                            self.move_dir = f"{vert}-{horiz}"
-                    else:
-                        self.move_dir = "STILL"
-
-                    error_x = self.smooth_cx - aim_x
-                    error_y = self.smooth_cy - aim_y
-                    error_x_ctrl = 0.0 if abs(error_x) < self.deadzone else error_x
-                    norm_x = float(np.clip(error_x_ctrl / (frame_w / 2.0), -1.0, 1.0))
-
-                    result_data.update({
-                        "tracking": True,
-                        "error_x": error_x_ctrl,
-                        "error_y": error_y,
-                        "norm_x": norm_x,
-                        "target_cx": self.smooth_cx,
-                        "target_cy": self.smooth_cy,
-                        "target_area": w * h,
-                        "bbox": (x, y, w, h),
-                        "vel_x": round(self.vel_x, 1),
-                        "vel_y": round(self.vel_y, 1),
-                        "speed": round(self.speed, 1),
-                        "heading_deg": round(self.heading_deg, 1),
-                        "move_dir": self.move_dir,
-                        "pred_target": [round(self.pred_cx, 1), round(self.pred_cy, 1)],
-                    })
-
-                    if draw:
-                        cv.rectangle(frame, (x, y), (x + w, y + h), color_bgr, 2)
-                        cv.circle(frame, (int(self.smooth_cx), int(self.smooth_cy)), 6, (0, 0, 255), -1)
-                        cv.line(frame, (aim_x, aim_y), (int(self.smooth_cx), int(self.smooth_cy)), (0, 255, 0), 2)
-                        # Gambar garis vektor prediksi arah gerak objek (kuning)
-                        if self.speed > 18.0:
-                            cv.arrowedLine(frame, (int(self.smooth_cx), int(self.smooth_cy)),
-                                           (int(self.pred_cx), int(self.pred_cy)), (0, 255, 255), 2, tipLength=0.25)
-                        cv.putText(frame, f"MODE: VISION AUTO NAV ({self.active_color})", (20, 35),
-                                   cv.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 0), 2)
-                        cv.putText(frame, f"ErrX: {error_x_ctrl:.1f} | Speed: {self.speed:.0f}px/s | Dir: {self.move_dir}", (20, 65),
-                                   cv.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 1)
+                if best_box is not None:
+                    self._bad_color_frames = 0
+                    bx_c, by_c, bw_c, bh_c = best_box
+                    csrt_area = max(1, w * h)
+                    hsv_area = max(1, bw_c * bh_c)
+                    # Sinkronkan ukuran & pusat bbox ke kontur HSV asli agar tidak mengecil
+                    x, y, w, h = bx_c, by_c, bw_c, bh_c
+                    area_mismatch = (csrt_area < 0.62 * hsv_area) or (csrt_area > 1.75 * hsv_area)
+                    center_drift = best_score > max(12.0, 0.25 * max(bw_c, bh_c))
+                    if (area_mismatch or center_drift) and (now_trk - self._last_reinit_ts) >= 0.45:
+                        try:
+                            new_trk = self.create_tracker()
+                            new_trk.init(frame, (x, y, w, h))
+                            self.tracker = new_trk
+                            self._last_reinit_ts = now_trk
+                        except Exception:
+                            pass
+                elif color_ratio < 0.08:
+                    self._bad_color_frames += 1
+                    if self._bad_color_frames >= 4:
+                        print(f"[VISION] Drift warna terdeteksi (ratio={color_ratio:.2f}) -> reset tracker & re-search")
+                        self.reset_tracker()
+                        result_data["lost"] = True
+                        valid = False
                 else:
-                    self.reset_tracker()
-                    result_data["lost"] = True
+                    self._bad_color_frames = 0
+
+            if valid:
+                raw_cx = max(0, min(x + w / 2.0, float(frame_w)))
+                raw_cy = max(0, min(y + h / 2.0, float(frame_h)))
+
+                if self.smooth_cx is None:
+                    self.smooth_cx = raw_cx
+                if self.smooth_cy is None:
+                    self.smooth_cy = raw_cy
+
+                # Exponential Moving Average (EMA) Smoothing
+                self.smooth_cx = self.alpha * raw_cx + (1.0 - self.alpha) * self.smooth_cx
+                self.smooth_cy = self.alpha * raw_cy + (1.0 - self.alpha) * self.smooth_cy
+
+                # --- ESTIMASI KECEPATAN & ARAH GERAK OBJEK (VELOCITY & TRAJECTORY) ---
+                now = time.time()
+                if self.last_cx is not None and self.last_t is not None:
+                    dt = max(1e-3, now - self.last_t)
+                    inst_vx = (self.smooth_cx - self.last_cx) / dt
+                    inst_vy = (self.smooth_cy - self.last_cy) / dt
+                    self.vel_x = 0.3 * inst_vx + 0.7 * self.vel_x
+                    self.vel_y = 0.3 * inst_vy + 0.7 * self.vel_y
+                else:
+                    self.vel_x = 0.0
+                    self.vel_y = 0.0
+
+                self.last_cx = self.smooth_cx
+                self.last_cy = self.smooth_cy
+                self.last_t = now
+                self.speed = float(np.hypot(self.vel_x, self.vel_y))
+
+                lookahead = 0.4
+                self.pred_cx = float(np.clip(self.smooth_cx + self.vel_x * lookahead, 0, frame_w))
+                self.pred_cy = float(np.clip(self.smooth_cy + self.vel_y * lookahead, 0, frame_h))
+
+                if self.speed > 18.0:
+                    self.heading_deg = float(np.degrees(np.arctan2(self.vel_y, self.vel_x)))
+                    if abs(self.vel_x) > abs(self.vel_y) * 1.2:
+                        self.move_dir = "RIGHT" if self.vel_x > 0 else "LEFT"
+                    elif abs(self.vel_y) > abs(self.vel_x) * 1.2:
+                        self.move_dir = "TOWARDS" if self.vel_y > 0 else "AWAY"
+                    else:
+                        horiz = "RIGHT" if self.vel_x > 0 else "LEFT"
+                        vert = "TOWARDS" if self.vel_y > 0 else "AWAY"
+                        self.move_dir = f"{vert}-{horiz}"
+                else:
+                    self.move_dir = "STILL"
+
+                error_x = self.smooth_cx - aim_x
+                error_y = self.smooth_cy - aim_y
+                error_x_ctrl = 0.0 if abs(error_x) < self.deadzone else error_x
+                norm_x = float(np.clip(error_x_ctrl / (frame_w / 2.0), -1.0, 1.0))
+
+                result_data.update({
+                    "tracking": True,
+                    "error_x": error_x_ctrl,
+                    "error_y": error_y,
+                    "norm_x": norm_x,
+                    "target_cx": self.smooth_cx,
+                    "target_cy": self.smooth_cy,
+                    "target_area": w * h,
+                    "bbox": (x, y, w, h),
+                    "vel_x": round(self.vel_x, 1),
+                    "vel_y": round(self.vel_y, 1),
+                    "speed": round(self.speed, 1),
+                    "heading_deg": round(self.heading_deg, 1),
+                    "move_dir": self.move_dir,
+                    "pred_target": [round(self.pred_cx, 1), round(self.pred_cy, 1)],
+                })
+
+                if draw:
+                    cv.rectangle(frame, (x, y), (x + w, y + h), color_bgr, 2)
+                    cv.circle(frame, (int(self.smooth_cx), int(self.smooth_cy)), 6, (0, 0, 255), -1)
+                    cv.line(frame, (aim_x, aim_y), (int(self.smooth_cx), int(self.smooth_cy)), (0, 255, 0), 2)
+                    if self.speed > 18.0:
+                        cv.arrowedLine(frame, (int(self.smooth_cx), int(self.smooth_cy)),
+                                       (int(self.pred_cx), int(self.pred_cy)), (0, 255, 255), 2, tipLength=0.25)
+                    cv.putText(frame, f"MODE: VISION AUTO NAV ({self.active_color})", (20, 35),
+                               cv.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 0), 2)
+                    cv.putText(frame, f"ErrX: {error_x_ctrl:.1f} | Speed: {self.speed:.0f}px/s | Dir: {self.move_dir}", (20, 65),
+                               cv.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 1)
             else:
                 result_data["lost"] = True
                 if draw:

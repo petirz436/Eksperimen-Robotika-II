@@ -285,6 +285,16 @@
       <div class="hint">Mulai dari Ki=0, Kd=0 lalu naikkan Kp hingga responsif, tambah Kd untuk redam goyang, dan Ki kecil bila belok kurang pas ke tengah.</div>
     </section>
 
+    <section class="card" id="cardMinimap">
+      <h2>Minimap &amp; Jejak Odometri</h2>
+      <canvas id="minimap" width="260" height="220" style="width:100%;height:200px;background:#0b1220;border:1px solid var(--border);border-radius:6px;display:block;margin-bottom:8px"></canvas>
+      <div class="row">
+        <button id="btnResetOdom" class="amber" title="Set posisi sekarang sebagai Home (0,0)">Set Home (0,0)</button>
+        <button id="btnReturnBase" class="violet" title="Putar menuju Home &amp; cari Base mendatar (CAM 90°)">Cari Base</button>
+      </div>
+      <div class="hint" id="minimapInfo">Sumber: Estimasi · Home (0,0) = kotak hijau, pickup = titik merah.</div>
+    </section>
+
     <section class="card">
       <h2>Developer &amp; Servis (OTA Update)</h2>
       <div style="margin-bottom:8px">
@@ -513,12 +523,15 @@ async function stopRecording() {
     console.error("Gagal stop recording:", e);
   }
 
-  // 2. Download CSV Telemetry Blackbox
+  // 2. Download CSV Telemetry Blackbox (Lengkap untuk Analisis ComVi, PID & Odometri)
   if (telemetryLog.length > 0) {
     const headers = [
-      "Timestamp", "Elapsed_s", "Mode", "Phase", "Color", "Tracking",
-      "Target_X", "Target_Y", "Error_X", "Error_Y", "Target_Area",
-      "Linear_Speed", "Angular_Speed", "Speed_Scale", "Gripper", "Lift",
+      "Timestamp", "Elapsed_s", "Mode", "Phase", "Color", "Tracking", "Base_Found",
+      "Target_X", "Target_Y", "BBox_W", "BBox_H", "Target_Area", "Area_Ratio",
+      "Error_X", "Error_Y", "Norm_X", "Obj_Vel_X", "Obj_Vel_Y", "Obj_Speed", "Obj_Dir",
+      "Kp", "Ki", "Kd", "PID_P", "PID_I", "PID_D", "PID_Out",
+      "Linear_Speed", "Angular_Speed", "Speed_Scale", "Cam_Deg", "Gripper", "Lift",
+      "Odom_X", "Odom_Y", "Odom_Deg", "Enc_L", "Enc_R", "Has_Encoder",
       "FPS", "Link_OK", "Battery_V", "Battery_Pct"
     ];
     const csvContent = "data:text/csv;charset=utf-8," + 
@@ -641,6 +654,8 @@ $("btnLegendClose").onclick = () => toggleLegend(false);
 $("legend").addEventListener("click", (e) => { if (e.target.id === "legend") toggleLegend(false); });
 $("btnAudio").onclick = () => { pulseButton("btnAudio"); toggleAudio(); };
 $("btnRec").onclick = () => { pulseButton("btnRec"); toggleRecord(); };
+$("btnResetOdom").onclick = () => { pulseButton("btnResetOdom"); action("reset_odom"); };
+$("btnReturnBase").onclick = () => { pulseButton("btnReturnBase"); action("return_base"); };
 
 // ------------------------------------------------------------ OTA Target Switch & Flash
 const otaSel = $("otaTargetSelect");
@@ -924,11 +939,13 @@ function updatePanel() {
     ["Baterai", `${bV.toFixed(1)}V (${bPct}%)`],
     ["Lin (m/s)", s.lin.toFixed(2)], ["Ang (rad/s)", s.ang.toFixed(2)],
     ["Speed", Math.round(s.speed_scale * 100) + "%"], ["Warna", s.color],
-    ["Gripper", s.grip + "° " + (s.grip > 45 ? "JEPIT" : "BUKA")], ["Lift", liftText],
+    ["Gripper", s.grip + "° " + (s.grip <= 45 ? "JEPIT" : "BUKA")], ["Lift", liftText],
     ["Kamera", (s.cam !== undefined ? s.cam : 90) + "°"],
     ["PID (P/I/D)", `${pidT[0].toFixed(2)} / ${pidT[1].toFixed(2)} / ${pidT[2].toFixed(2)}`],
     ["Odom (X, Y)", `${(s.odom_x || 0).toFixed(2)}m, ${(s.odom_y || 0).toFixed(2)}m`],
     ["Heading (θ)", `${(s.odom_deg || 0).toFixed(1)}°`],
+    ["Encoder (L/R)", `${s.enc_l || 0} / ${s.enc_r || 0} (${s.has_encoder ? "ENC" : "EST"})`],
+    ["Base", s.base_found ? `TERDETEKSI (${(s.base_aspect || 0).toFixed(1)}x)` : "-"],
     ["Gerak Objek", s.obj_speed > 18 ? `${s.obj_speed.toFixed(0)} px/s [${s.obj_dir}]` : "DIAM"],
     ["Err X", s.err_x + " px"], ["Norm X", s.norm_x.toFixed(2)],
     ["Area", s.area], ["Kandidat", s.targets.length],
@@ -944,12 +961,94 @@ function updatePanel() {
     const sec = String(secs % 60).padStart(2, "0");
     $("btnRec").innerHTML = `<span class="dot"></span> REC ${m}:${sec}`;
 
+    const bb = s.bbox || [0, 0, 0, 0];
+    const pidCfg = s.pid || {};
     telemetryLog.push([
-      new Date().toISOString(), elapsed, s.mode, s.phase, s.color, s.tracking ? "YES" : "NO",
+      new Date().toISOString(), elapsed, s.mode, s.phase, s.color, s.tracking ? "YES" : "NO", s.base_found ? "YES" : "NO",
       s.target_center ? s.target_center[0] : 0, s.target_center ? s.target_center[1] : 0,
-      s.err_x, s.err_y, s.area, s.lin, s.ang, s.speed_scale, s.grip, s.lift,
+      bb[2] || 0, bb[3] || 0, s.area, s.area_ratio || 0,
+      s.err_x, s.err_y, s.norm_x, s.obj_vel_x || 0, s.obj_vel_y || 0, s.obj_speed || 0, s.obj_dir || "STILL",
+      pidCfg.kp || 0, pidCfg.ki || 0, pidCfg.kd || 0, pidT[0], pidT[1], pidT[2], pidT[3],
+      s.lin, s.ang, s.speed_scale, s.cam !== undefined ? s.cam : 90, s.grip, s.lift,
+      s.odom_x || 0, s.odom_y || 0, s.odom_deg || 0, s.enc_l || 0, s.enc_r || 0, s.has_encoder ? "1" : "0",
       s.fps, s.link ? "1" : "0", bV, bPct
     ]);
+  }
+  drawMinimap(s);
+}
+
+// ------------------------------------------------------------ Minimap 2D Canvas
+function drawMinimap(s) {
+  const cv = $("minimap");
+  if (!cv || !s) return;
+  const g = cv.getContext("2d");
+  const W = cv.width, H = cv.height;
+  g.clearRect(0, 0, W, H);
+  g.fillStyle = "#0b1220";
+  g.fillRect(0, 0, W, H);
+
+  const trail = s.trail || [[0, 0, "IDLE"]];
+  const px = s.odom_x || 0, py = s.odom_y || 0;
+  let maxR = 1.2;
+  trail.forEach((pt) => { maxR = Math.max(maxR, Math.abs(pt[0]) + 0.3, Math.abs(pt[1]) + 0.3); });
+  maxR = Math.max(maxR, Math.abs(px) + 0.3, Math.abs(py) + 0.3);
+  const scale = (Math.min(W, H) * 0.44) / maxR;
+  const toX = (x) => W / 2 + x * scale;
+  const toY = (y) => H / 2 - y * scale;
+
+  // Grid tiap 0.5 meter
+  g.strokeStyle = "rgba(148,163,184,0.16)";
+  g.lineWidth = 1;
+  const stepM = maxR > 3 ? 1.0 : 0.5;
+  for (let m = -Math.ceil(maxR); m <= Math.ceil(maxR); m += stepM) {
+    g.beginPath(); g.moveTo(toX(m), 0); g.lineTo(toX(m), H); g.stroke();
+    g.beginPath(); g.moveTo(0, toY(m)); g.lineTo(W, toY(m)); g.stroke();
+  }
+  // Sumbu 0
+  g.strokeStyle = "rgba(148,163,184,0.35)";
+  g.beginPath(); g.moveTo(W / 2, 0); g.lineTo(W / 2, H); g.moveTo(0, H / 2); g.lineTo(W, H / 2); g.stroke();
+
+  // Titik HOME (0,0)
+  g.fillStyle = "#22c55e";
+  g.fillRect(toX(0) - 5, toY(0) - 5, 10, 10);
+  g.fillStyle = "#86efac";
+  g.font = "600 10px ui-monospace, monospace";
+  g.fillText("HOME", toX(0) + 7, toY(0) + 3);
+
+  // Garis jejak perjalanan
+  if (trail.length > 1) {
+    g.lineWidth = 2;
+    for (let i = 1; i < trail.length; i++) {
+      g.strokeStyle = trail[i][2] === "RETURN_BASE" ? "#f59e0b" : "#38bdf8";
+      g.beginPath();
+      g.moveTo(toX(trail[i - 1][0]), toY(trail[i - 1][1]));
+      g.lineTo(toX(trail[i][0]), toY(trail[i][1]));
+      g.stroke();
+    }
+  }
+
+  // Titik lokasi pickup
+  (s.pickup_points || []).forEach((pt) => {
+    g.fillStyle = "#ef4444";
+    g.beginPath(); g.arc(toX(pt[0]), toY(pt[1]), 4, 0, Math.PI * 2); g.fill();
+  });
+
+  // Segitiga posisi & arah hadap (heading) robot
+  const rx = toX(px), ry = toY(py);
+  const rad = ((s.odom_deg || 0) * Math.PI) / 180;
+  g.save();
+  g.translate(rx, ry);
+  g.rotate(-rad);
+  g.fillStyle = "#facc15";
+  g.beginPath();
+  g.moveTo(9, 0); g.lineTo(-6, -5); g.lineTo(-6, 5); g.closePath();
+  g.fill();
+  g.restore();
+
+  const distHome = Math.hypot(px, py);
+  const infoEl = $("minimapInfo");
+  if (infoEl) {
+    infoEl.textContent = `${s.has_encoder ? "Encoder JGA25" : "Estimasi"} · X:${px.toFixed(2)}m Y:${py.toFixed(2)}m · θ:${(s.odom_deg || 0).toFixed(0)}° · Jarak Home:${distHome.toFixed(2)}m`;
   }
 }
 
@@ -995,6 +1094,14 @@ function drawHUD() {
   const r = videoRect(), X = (v) => r.x + v * r.s, Y = (v) => r.y + v * r.s;
   const tc = TCOL[s.color] || "#fff";
   const ax = X(s.aim[0]), ay = Y(s.aim[1]);
+
+  // Base warna mendatar terdeteksi (saat RETURN_BASE / AT_BASE)
+  if (s.base_found && s.base_bbox) {
+    const [x, y, w, h] = s.base_bbox;
+    ctx.strokeStyle = "#00e5ff"; ctx.lineWidth = 2.5;
+    ctx.strokeRect(X(x), Y(y), w * r.s, h * r.s);
+    label(`BASE ${s.color} (${(s.base_aspect || 0).toFixed(1)}x)`, X(x), Y(y) - 19, "#00e5ff");
+  }
 
   // Kandidat warna (belum lock)
   if (!s.tracking) s.targets.forEach((t) => {
@@ -1056,7 +1163,7 @@ function drawHUD() {
     : s.lift === 91 ? "HOLD"
     : (s.lift > 45 ? "ATAS" : "BAWAH");
   label("LIN " + s.lin.toFixed(2) + "  ANG " + s.ang.toFixed(2) + "  SPD " + Math.round(s.speed_scale * 100) + "%", 10, H - 50, "#fff");
-  label("GRIP " + (s.grip > 45 ? "JEPIT" : "BUKA") + "  LIFT " + hudLift + "  CAM " + (s.cam !== undefined ? s.cam : 90) + "°  ERR " + s.err_x, 10, H - 28, "#fff");
+  label("GRIP " + (s.grip <= 45 ? "JEPIT" : "BUKA") + "  LIFT " + hudLift + "  CAM " + (s.cam !== undefined ? s.cam : 90) + "°  ERR " + s.err_x, 10, H - 28, "#fff");
   label("H = legenda", W - 10, H - 28, "#bbb", "right");
 
   // Event singkat
