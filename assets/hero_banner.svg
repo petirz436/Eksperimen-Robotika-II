@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 260" width="100%" height="260" fill="none">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1200" y2="260" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#090d16"/>
+      <stop offset="50%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#0b1322"/>
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="50%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#a855f7"/>
+    </linearGradient>
+    <linearGradient id="scanGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#10b981" stop-opacity="0"/>
+      <stop offset="50%" stop-color="#10b981" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#10b981" stop-opacity="0"/>
+    </linearGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#1e293b" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <!-- Background + Grid -->
+  <rect width="1200" height="260" rx="16" fill="url(#bgGrad)"/>
+  <rect width="1200" height="260" rx="16" fill="url(#grid)" opacity="0.65"/>
+
+  <!-- Animated Scanline -->
+  <rect x="0" y="0" width="1200" height="44" fill="url(#scanGrad)">
+    <animate attributeName="y" values="-44;260;-44" dur="5.5s" repeatCount="indefinite"/>
+  </rect>
+
+  <!-- Border -->
+  <rect x="1" y="1" width="1198" height="258" rx="15" stroke="url(#accentGrad)" stroke-width="2" opacity="0.55"/>
+
+  <!-- Left Animated Crosshair / Radar HUD -->
+  <g transform="translate(130, 130)">
+    <circle cx="0" cy="0" r="64" stroke="#1e293b" stroke-width="2"/>
+    <circle cx="0" cy="0" r="46" stroke="#10b981" stroke-width="2" stroke-dasharray="18 10" opacity="0.85">
+      <animateTransform attributeName="transform" type="rotate" from="0" to="360" dur="10s" repeatCount="indefinite"/>
+    </circle>
+    <circle cx="0" cy="0" r="28" stroke="#38bdf8" stroke-width="1.5" stroke-dasharray="8 8" opacity="0.8">
+      <animateTransform attributeName="transform" type="rotate" from="360" to="0" dur="7s" repeatCount="indefinite"/>
+    </circle>
+    <line x1="-74" y1="0" x2="-36" y2="0" stroke="#38bdf8" stroke-width="2"/>
+    <line x1="36" y1="0" x2="74" y2="0" stroke="#38bdf8" stroke-width="2"/>
+    <line x1="0" y1="-74" x2="0" y2="-36" stroke="#38bdf8" stroke-width="2"/>
+    <line x1="0" y1="36" x2="0" y2="74" stroke="#38bdf8" stroke-width="2"/>
+    <circle cx="0" cy="0" r="5" fill="#10b981">
+      <animate attributeName="r" values="4;7;4" dur="1.8s" repeatCount="indefinite"/>
+      <animate attributeName="opacity" values="1;0.45;1" dur="1.8s" repeatCount="indefinite"/>
+    </circle>
+  </g>
+
+  <!-- Title & Subtitle -->
+  <g transform="translate(245, 86)">
+    <rect x="0" y="-30" width="215" height="24" rx="12" fill="#10b98122" stroke="#10b98166" stroke-width="1"/>
+    <circle cx="14" cy="-18" r="4" fill="#10b981">
+      <animate attributeName="opacity" values="1;0.25;1" dur="1.2s" repeatCount="indefinite"/>
+    </circle>
+    <text x="26" y="-14" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#34d399" letter-spacing="1.2">AUTOSTACK CHALLENGE</text>
+
+    <text x="0" y="34" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="48" font-weight="800" fill="#f8fafc" letter-spacing="-0.5">EKSBOT2</text>
+    <text x="235" y="34" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="48" font-weight="300" fill="url(#accentGrad)">AUTONOMOUS</text>
+
+    <text x="0" y="68" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="16" fill="#94a3b8">
+      Hybrid HSV + CSRT Vision  ·  PID Steering &amp; Auto-Tilt  ·  Web HMI &amp; 2D Odometry  ·  Distributed ESP32 + Nano
+    </text>
+
+    <!-- Status Pills -->
+    <g transform="translate(0, 92)">
+      <rect x="0" y="0" width="132" height="26" rx="6" fill="#1e293b" stroke="#334155"/>
+      <text x="12" y="17" font-family="ui-monospace, monospace" font-size="12" fill="#38bdf8">ESP32-CAM :80</text>
+
+      <rect x="144" y="0" width="150" height="26" rx="6" fill="#1e293b" stroke="#334155"/>
+      <text x="156" y="17" font-family="ui-monospace, monospace" font-size="12" fill="#34d399">UDP CTRL :8888</text>
+
+      <rect x="306" y="0" width="142" height="26" rx="6" fill="#1e293b" stroke="#334155"/>
+      <text x="318" y="17" font-family="ui-monospace, monospace" font-size="12" fill="#c084fc">NEMA17 + SG90</text>
+
+      <rect x="460" y="0" width="148" height="26" rx="6" fill="#1e293b" stroke="#334155"/>
+      <text x="472" y="17" font-family="ui-monospace, monospace" font-size="12" fill="#fbbf24">JGA25-370 ENC</text>
+    </g>
+  </g>
+</svg>
+
