@@ -10,7 +10,7 @@
  *
  * Aktuator yang Dikendalikan:
  * 1. SERVO KAMERA (SG90)      : Pin D2       (Sudut: 0 - 180°, Default: 90° Netral)
- * 2. LIFTER STEPPER (28BYJ-48): Pin D7, D8, D9, D10 -> ULN2003 IN1..IN4
+ * 2. LIFTER STEPPER (NEMA 17) : Pin D8 (EN), D9 (DIR), D10 (STEP) -> DRV8825
  * 3. SERVO GRIPPER KIRI/KANAN : Pin D11, D12 (Sudut: 0 - 180°, Default: 0° Terbuka / Open)
  *
  * Format Protokol Serial:
@@ -33,45 +33,30 @@
 #define SERVO_SAPU_PIN    5  // Pin Servo Penyapu
 #define GRIP_R_INVERT     1  // 1 = arah kanan dibalik (180 - grip) agar menjepit simetris, 0 = searah
 
-#define STEPPER_IN1_PIN   7
-#define STEPPER_IN2_PIN   8
-#define STEPPER_IN3_PIN   9
-#define STEPPER_IN4_PIN   10
-#define STEPPER_MAX_STEPS 4096L       // 4096 half-step = 1 putaran penuh 28BYJ-48 (sesuaikan panjang tali kerek)
-#define STEPPER_STEP_US   1100UL      // Interval antar half-step (microseconds, ~900 step/detik)
-#define STEPPER_HOLD_COIL 0           // 0 = matikan koil saat diam (dingin & hemat baterai), 1 = tahan posisi
+#define STEPPER_EN_PIN    10           // Pin Enable DRV8825 (Active LOW: LOW = aktif, HIGH = mati)
+#define STEPPER_DIR_PIN   8           // Pin Arah DRV8825 (DIR)
+#define STEPPER_STEP_PIN  9          // Pin Pulsa Langkah DRV8825 (STEP)
+#define STEPPER_MAX_STEPS 200L        // NEMA 17 full-step = 200 step/putaran (untuk mode posisi AUTO)
+#define STEPPER_STEP_US   6000UL      // Interval antar step (6000 us = kecepatan sedang-pelan, lebih halus & torsi lebih kuat)
+#define STEPPER_HOLD_COIL 1           // 1 = tahan posisi agar lift tidak melorot, 0 = matikan koil saat diam
 
-const uint8_t HALF_STEP_SEQ[8][4] = {
-  {1, 0, 0, 0},
-  {1, 1, 0, 0},
-  {0, 1, 0, 0},
-  {0, 1, 1, 0},
-  {0, 0, 1, 0},
-  {0, 0, 1, 1},
-  {0, 0, 0, 1},
-  {1, 0, 0, 1}
-};
+// Kode khusus mode Jog Kontinu (dalam rentang 0..180 agar kompatibel dengan ESP32)
+#define LIFT_JOG_UP_CODE   180
+#define LIFT_JOG_DOWN_CODE 179
+#define LIFT_JOG_STOP_CODE 91
+#define JOG_TIMEOUT_MS     450UL
 
 long targetStepperPos = 0;
 long currentStepperPos = 0;
-uint8_t stepPhase = 0;
 unsigned long lastStepUs = 0;
+unsigned long lastJogMs = 0;
+int8_t jogDir = 0;                    // +1 = naik terus, -1 = turun terus, 0 = mode posisi
 bool coilsActive = false;
 
-void setStepperCoils(uint8_t phase) {
-  digitalWrite(STEPPER_IN1_PIN, HALF_STEP_SEQ[phase][0]);
-  digitalWrite(STEPPER_IN2_PIN, HALF_STEP_SEQ[phase][1]);
-  digitalWrite(STEPPER_IN3_PIN, HALF_STEP_SEQ[phase][2]);
-  digitalWrite(STEPPER_IN4_PIN, HALF_STEP_SEQ[phase][3]);
-  coilsActive = true;
-}
-
-void releaseStepperCoils() {
-  digitalWrite(STEPPER_IN1_PIN, LOW);
-  digitalWrite(STEPPER_IN2_PIN, LOW);
-  digitalWrite(STEPPER_IN3_PIN, LOW);
-  digitalWrite(STEPPER_IN4_PIN, LOW);
-  coilsActive = false;
+void setStepperEnable(bool enable) {
+  // DRV8825 menggunakan logika Active LOW pada pin EN
+  digitalWrite(STEPPER_EN_PIN, enable ? LOW : HIGH);
+  coilsActive = enable;
 }
 
 // ======================================================================
@@ -102,8 +87,21 @@ void applyActuators(int cam, int lift, int grip) {
 
   // 1. Servo Kamera digerakkan bertahap (smooth ramp) di loop()
 
-  // 2. Eksekusi Lifter Stepper 28BYJ-48
-  targetStepperPos = map(currentLiftAngle, 0, 180, 0, STEPPER_MAX_STEPS);
+  // 2. Eksekusi Lifter Stepper NEMA 17 + DRV8825
+  if (currentLiftAngle == LIFT_JOG_UP_CODE) {
+    jogDir = 1;
+    lastJogMs = millis();
+  } else if (currentLiftAngle == LIFT_JOG_DOWN_CODE) {
+    jogDir = -1;
+    lastJogMs = millis();
+  } else if (currentLiftAngle == LIFT_JOG_STOP_CODE) {
+    jogDir = 0;
+    targetStepperPos = currentStepperPos;
+  } else {
+    // Mode posisi standar (0 / 90 dari mode AUTO atau tombol klik)
+    jogDir = 0;
+    targetStepperPos = map(currentLiftAngle, 0, 180, 0, STEPPER_MAX_STEPS);
+  }
 
   // 3. Eksekusi Gripper Kiri & Kanan (gerak menjepit simetris)
   int gripL = currentGripAngle;
@@ -139,13 +137,14 @@ void setup() {
   // Hardware Serial ke ESP32 @ 115200 baud
   Serial.begin(115200);
 
-  // Pasang Servo & Pin Stepper
+  // Pasang Servo & Pin Stepper DRV8825
   servoCam.attach(SERVO_CAM_PIN);
-  pinMode(STEPPER_IN1_PIN, OUTPUT);
-  pinMode(STEPPER_IN2_PIN, OUTPUT);
-  pinMode(STEPPER_IN3_PIN, OUTPUT);
-  pinMode(STEPPER_IN4_PIN, OUTPUT);
-  releaseStepperCoils();
+  pinMode(STEPPER_EN_PIN, OUTPUT);
+  pinMode(STEPPER_DIR_PIN, OUTPUT);
+  pinMode(STEPPER_STEP_PIN, OUTPUT);
+  digitalWrite(STEPPER_STEP_PIN, LOW);
+  digitalWrite(STEPPER_DIR_PIN, LOW);
+  setStepperEnable(STEPPER_HOLD_COIL != 0);
   servoGripL.attach(SERVO_GRIP_L_PIN);
   servoGripR.attach(SERVO_GRIP_R_PIN);
 
@@ -186,22 +185,43 @@ void loop() {
     }
   }
 
-  // 3. Penggerak stepper 28BYJ-48 (half-step non-blocking berbasis micros())
-  if (currentStepperPos != targetStepperPos) {
+  // 3. Penggerak stepper NEMA 17 + DRV8825 (non-blocking berbasis micros())
+  if (jogDir != 0 && (millis() - lastJogMs > JOG_TIMEOUT_MS)) {
+    jogDir = 0;
+    targetStepperPos = currentStepperPos;
+  }
+
+  bool shouldStep = false;
+  bool dirUp = false;
+  if (jogDir != 0) {
+    shouldStep = true;
+    dirUp = (jogDir > 0);
+  } else if (currentStepperPos != targetStepperPos) {
+    shouldStep = true;
+    dirUp = (currentStepperPos < targetStepperPos);
+  }
+
+  if (shouldStep) {
+    if (!coilsActive) {
+      setStepperEnable(true);
+    }
     unsigned long nowUs = micros();
     if (nowUs - lastStepUs >= STEPPER_STEP_US) {
       lastStepUs = nowUs;
-      if (currentStepperPos < targetStepperPos) {
-        stepPhase = (stepPhase + 1) & 0x07;
-        currentStepperPos++;
-      } else {
-        stepPhase = (stepPhase + 7) & 0x07;
-        currentStepperPos--;
+      digitalWrite(STEPPER_DIR_PIN, dirUp ? HIGH : LOW); // Balik HIGH/LOW jika arah naik-turun terbalik
+      delayMicroseconds(2);
+
+      // DRV8825 butuh lebar pulsa HIGH minimal ~1.9 us
+      digitalWrite(STEPPER_STEP_PIN, HIGH);
+      delayMicroseconds(3);
+      digitalWrite(STEPPER_STEP_PIN, LOW);
+
+      currentStepperPos += dirUp ? 1 : -1;
+      if (jogDir != 0) {
+        targetStepperPos = currentStepperPos;
       }
-      setStepperCoils(stepPhase);
     }
   } else if (!STEPPER_HOLD_COIL && coilsActive) {
-    releaseStepperCoils();
+    setStepperEnable(false);
   }
 }
-
