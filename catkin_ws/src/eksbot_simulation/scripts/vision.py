@@ -502,13 +502,14 @@ class VisionEngine:
 
         return cv.bitwise_or(small_mask, split_large)
 
-    def detect_base(self, frame, aim=None, color_name=None):
+    def detect_base(self, frame, aim=None, color_name=None, cam_deg=90.0):
         """
         Mendeteksi Base tim yang lebar & mendatar (bukan mengotak seperti kubus).
-        Ciri Base dari kamera 90°:
+        Ciri Base:
         - Warna sesuai HSV target aktif (tanpa Canny-split agar area lantai tidak terpotong)
-        - Aspect ratio w/h >= 1.65 (lebar & mendatar)
-        - Lebar >= 22% lebar frame dan luas >= 600 px^2 di zona lantai
+        - Mengabaikan zona capit bawah-tengah saat kamera >= 40° agar kubus yang sedang dibawa
+          di dalam gripper tidak pernah salah terdeteksi sebagai Base!
+        - Aspect ratio w/h >= 1.75 & lebar >= 26% frame (atau hamparan >= 62% lebar frame saat cam <= 38°)
         """
         frame_h, frame_w = frame.shape[:2]
         aim_x, _ = (frame_w // 2, frame_h // 2) if aim is None else (int(aim[0]), int(aim[1]))
@@ -520,6 +521,14 @@ class VisionEngine:
         if preset["lower2"] is not None and preset["upper2"] is not None:
             mask = cv.bitwise_or(mask, cv.inRange(hsv, preset["lower2"], preset["upper2"]))
 
+        # Mask out zona kubus yang sedang dipegang di dalam capit (bawah-tengah frame)
+        # agar kubus di gripper tidak pernah dianggap Base dan tidak menarik kamera menunduk!
+        if float(cam_deg) >= 40.0:
+            y_cut = int(frame_h * 0.72)
+            x_lo = int(frame_w * 0.24)
+            x_hi = int(frame_w * 0.76)
+            mask[y_cut:frame_h, x_lo:x_hi] = 0
+
         k_close = np.ones((7, 7), np.uint8)
         k_open = np.ones((5, 5), np.uint8)
         mask = cv.morphologyEx(mask, cv.MORPH_CLOSE, k_close)
@@ -530,12 +539,15 @@ class VisionEngine:
         best_score = 0.0
         for c in contours:
             area = cv.contourArea(c)
-            if area < 600:
+            if area < 700:
                 continue
             x, y, w, h = cv.boundingRect(c)
             aspect = float(w) / float(max(1, h))
-            # Filter wajib: lebar & mendatar (membedakan Base dari kubus kotak)
-            if aspect < 1.65 or w < (frame_w * 0.22) or (y + h) < (frame_h * 0.35):
+            # Filter ketat: wajib lebar & mendatar (menolak kubus kotak),
+            # atau hamparan Base sangat lebar (>62% frame) ketika kamera sudah menunduk dekat (<=38°)
+            is_wide_flat = (aspect >= 1.75 and w >= (frame_w * 0.26) and (y + h) >= (frame_h * 0.30))
+            is_close_floor_base = (float(cam_deg) <= 38.0 and w >= (frame_w * 0.62) and area >= 6500)
+            if not (is_wide_flat or is_close_floor_base):
                 continue
             score = area * min(aspect, 4.0)
             if score > best_score:
@@ -570,7 +582,7 @@ class VisionEngine:
             "base_aspect": round(aspect, 2),
         }
 
-    def process_frame(self, frame, manual_mode=False, aim=None, draw=True, find_base=False):
+    def process_frame(self, frame, manual_mode=False, aim=None, draw=True, find_base=False, cam_deg=90.0):
         """
         Memproses frame gambar.
         Param:
@@ -616,7 +628,7 @@ class VisionEngine:
 
         # 0. MODE DETEKSI BASE MENDATAR (saat pulang membawa kubus)
         if find_base:
-            binfo = self.detect_base(frame, aim=(aim_x, aim_y))
+            binfo = self.detect_base(frame, aim=(aim_x, aim_y), cam_deg=cam_deg)
             result_data.update(binfo)
             if draw and binfo["base_found"] and binfo["base_bbox"]:
                 bx, by, bw, bh = binfo["base_bbox"]
@@ -820,6 +832,10 @@ class VisionEngine:
                 if area < self.min_area:
                     continue
                 x, y, w, h = cv.boundingRect(c)
+                aspect = float(w) / float(max(1, h))
+                # Pisahkan Base mendatar (lebar & pipih) dari kandidat Kubus #1, #2, #3...
+                if aspect >= 1.85 and w >= (frame_w * 0.26) and area >= 700:
+                    continue
                 M = cv.moments(c)
                 cx_t = int(M["m10"] / M["m00"]) if M["m00"] != 0 else x + w // 2
                 cy_t = int(M["m01"] / M["m00"]) if M["m00"] != 0 else y + h // 2
@@ -829,6 +845,10 @@ class VisionEngine:
                     "center": (cx_t, cy_t),
                     "area": area
                 })
+
+            # Deteksi Base secara paralel di mode preview agar HUD menampilkan BASE terpisah dari Kubus #1, #2, #3
+            binfo = self.detect_base(frame, aim=(aim_x, aim_y), cam_deg=cam_deg)
+            result_data.update(binfo)
 
             # Urutkan: Balok paling dekat (posisi vertikal / dasar kotak paling bawah di POV)
             # didahulukan. Jika jarak mirip, pilih area terbesar.

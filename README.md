@@ -13,6 +13,7 @@
 
 <p>
   <a href="#-live-demo--web-hmi-showcase">Live Demo</a> •
+  <a href="LAPORAN.md">📊 Laporan &amp; Plot Telemetri</a> •
   <a href="#1-gambaran--arsitektur-sistem">Arsitektur</a> •
   <a href="#2-spesifikasi-hardware-jaringan--pinout">Pinout &amp; Jaringan</a> •
   <a href="#5-cara-menjalankan-sistem">Cara Menjalankan</a> •
@@ -31,17 +32,17 @@
 
 <table>
   <tr>
-    <th width="50%">🤖 Autonomous Vision Tracking (Real Robot)</th>
-    <th width="50%">🖥️ Web HMI Pilot Console &amp; Live HUD</th>
+    <th width="50%">🤖 Autonomous Full Mission (CV Overlay Real Robot)</th>
+    <th width="50%">🏁 Adaptive Return Base → AT_BASE (68° → 20°)</th>
   </tr>
   <tr>
     <td align="center">
-      <img src="assets/eksbot2_demo.gif" alt="Eksbot2 Autonomous Tracking Demo" width="100%"/>
-      <br/><sub><i>Rekaman kamera on-board ESP32-CAM saat mengunci &amp; mengejar target kubus</i></sub>
+      <img src="assets/demo_run1_full_mission.gif" alt="Eksbot2 Full Mission Demo" width="100%"/>
+      <br/><sub><i>Lock kubus → auto-tilt 20° → jepit (85°) &amp; angkat NEMA 17 → pulang ke Home · <a href="LAPORAN.md">Lihat Laporan &amp; Plot ↗</a></i></sub>
     </td>
     <td align="center">
-      <img src="assets/hmi_preview.jpg" alt="Eksbot2 Web HMI Pilot Console" width="100%"/>
-      <br/><sub><i>Live HUD, PID/HSV Tuner, Minimap 2D, Blackbox MP4+CSV &amp; 1-Click OTA</i></sub>
+      <img src="assets/demo_run2_return_base.gif" alt="Eksbot2 Adaptive Return Base Demo" width="100%"/>
+      <br/><sub><i>Deteksi BASE BLUE (cyan) → full-lock PID → step-down 20° → berhenti aman di AT_BASE</i></sub>
     </td>
   </tr>
 </table>
@@ -122,10 +123,10 @@ flowchart LR
 | **ESP32-Control** | Motor Kiri (L298N/BTS7960) | `ENA: 4`, `IN1: 16`, `IN2: 17` | PWM + arah roda kiri (kompensasi `MIN_PWM = 60`) |
 | **ESP32-Control** | Motor Kanan (L298N/BTS7960) | `ENB: 21`, `IN3: 19`, `IN4: 18` | PWM + arah roda kanan (`WHEEL_BASE = 0.26 m`) |
 | **ESP32-Control** | UART2 $\leftrightarrow$ Arduino Nano | `TX2: 22` $\rightarrow$ `D0`, `RX2: 23` $\leftarrow$ `D1` | Serial `115200` baud (`ACT:<cam>,<lift>,<grip>,<sum>\n`, refresh `80 ms`) |
-| **ESP32-Control** | Encoder JGA25-370 (Kiri / Kanan) | Kiri: `IO14` (A), `IO12` (B) · Kanan: `IO26` (A), `IO27` (B) | Debounce `500 µs`, `234 tick/rev` (1x `RISING`), telemetri UDP `4 Hz` |
+| **ESP32-Control** | Encoder JGA25-370 (Kiri / Kanan) | Kiri: `IO27` (A), `IO14` (B) · Kanan: `IO25` (A), `IO26` (B) | Bebas strapping `IO12`, debounce `500 µs`, `234 tick/rev`, RPM + Trim PWM, UDP `4 Hz` |
 | **ESP32-Control** | Sensor Baterai | `GPIO 34` (ADC) | Divider `4.0x` untuk LiPo 3S (`9.9V – 12.6V`) |
-| **Arduino Nano** | Servo Kamera (SG90) | `D2` | Sudut `0°–180°`, default `90°`, auto-tilt bertahap hingga `20°` (`CAM_RAMP_MS = 10`) |
-| **Arduino Nano** | Servo Gripper Kiri & Kanan | `D3` (Kiri), `D4` (Kanan) | Fisik: `0°` = **JEPIT/TUTUP**, `90°` = **BUKA**; kanan ter-invert (`180 - grip`) |
+| **Arduino Nano** | Servo Kamera (SG90) | `D2` | Sudut `0°–180°`, default `90°`, auto-tilt adaptif hingga `20°` (`CAM_RAMP_MS = 10`) |
+| **Arduino Nano** | Servo Gripper Kiri & Kanan | `D3` (Kiri), `D4` (Kanan) | Toleransi aman `5°–175°`: **`85°/95°`** = JEPIT (kendur `1°` ke `84°/96°`, tahan aktif), **`5°/175°`** = BUKA |
 | **Arduino Nano** | Lifter Stepper (NEMA 17 + DRV8825) | `D10` (EN), `D8` (DIR), `D9` (STEP) | Mode Hybrid: `180` Jog Naik, `179` Jog Turun, `91` Stop/Hold, `0/90` Posisi AUTO |
 
 > [!IMPORTANT]
@@ -138,10 +139,11 @@ flowchart LR
 ```text
 eksbot2/
 ├── README.md                                  # Dokumentasi utama proyek
+├── LAPORAN.md                                 # Laporan pengujian lapangan, plot telemetri 4-panel & demo GIF
 ├── PROGRESS_REPORT.md                         # Laporan progres & histori log AI
 ├── setup_env.sh                               # Script setup ROS_IP & ROS_MASTER_URI
 ├── flash_ota.py                               # Tool 1-klik compile & flash OTA/USB (ESP32 & Nano)
-├── assets/                                    # Media visual README (banner SVG, demo GIF, preview HMI)
+├── assets/                                    # Media visual README & LAPORAN (banner SVG, demo GIF, plot PNG)
 ├── program_dimas/                             # Referensi awal pinout & komunikasi ESP32
 ├── spesifikasi/                               # Gambar acuan arena, kubus, dan robot
 ├── tes_cam_lcd/                               # Uji kamera + LCD (referensi firmware kamera)
@@ -301,6 +303,7 @@ Di [`applyMotorControl`](catkin_ws/src/eksbot_simulation/firmware/firmware_esp32
 
 ## 8. Histori Progres & Log Troubleshooting
 
+* Laporan pengujian lapangan & plot telemetri lengkap tersedia di [`LAPORAN.md`](LAPORAN.md).
 * Log perkembangan arsitektur dicatat di [`PROGRESS_REPORT.md`](PROGRESS_REPORT.md).
 
 ### Ringkasan Log Troubleshooting Lapangan

@@ -27,6 +27,9 @@
 #include <Update.h>
 #include <stdlib.h>
 
+#define FW_CAM_VERSION "cam-v2.1"
+#define FW_BUILD_TS    __DATE__ " " __TIME__
+
 // --- PILIH MODEL BOARD SESUAI BOARD ESP32 ANDA ---
 #define CAMERA_MODEL_WROVER_KIT   // Board ESP32-WROVER-DEV / WROVER Kit (sama dengan tescamesp.cpp)
 // #define CAMERA_MODEL_AI_THINKER // Board ESP32-CAM AI-Thinker
@@ -229,6 +232,15 @@ static esp_err_t ota_options_handler(httpd_req_t *req) {
   return httpd_resp_send(req, NULL, 0);
 }
 
+static esp_err_t version_get_handler(httpd_req_t *req) {
+  set_cors_headers(req);
+  httpd_resp_set_type(req, "application/json; charset=utf-8");
+  char buf[160];
+  snprintf(buf, sizeof(buf), "{\"board\":\"esp32-cam\",\"fw\":\"%s\",\"build\":\"%s\"}",
+           FW_CAM_VERSION, FW_BUILD_TS);
+  return httpd_resp_sendstr(req, buf);
+}
+
 static esp_err_t ota_get_handler(httpd_req_t *req) {
   set_cors_headers(req);
   httpd_resp_set_type(req, "text/html; charset=utf-8");
@@ -296,6 +308,12 @@ void startCameraServer() {
     .handler   = ota_post_handler,
     .user_ctx  = NULL
   };
+  httpd_uri_t version_uri = {
+    .uri       = "/version",
+    .method    = HTTP_GET,
+    .handler   = version_get_handler,
+    .user_ctx  = NULL
+  };
   httpd_uri_t ota_opt_uri = {
     .uri       = "/update",
     .method    = HTTP_OPTIONS,
@@ -305,9 +323,11 @@ void startCameraServer() {
 
   if (httpd_start(&stream_httpd, &config) == ESP_OK) {
     httpd_register_uri_handler(stream_httpd, &stream_uri);
+    httpd_register_uri_handler(stream_httpd, &version_uri);
     httpd_register_uri_handler(stream_httpd, &ota_get_uri);
     httpd_register_uri_handler(stream_httpd, &ota_post_uri);
     httpd_register_uri_handler(stream_httpd, &ota_opt_uri);
+    Serial.printf("FW Version: %s (%s)\n", FW_CAM_VERSION, FW_BUILD_TS);
     Serial.println("MJPEG stream aktif di http://192.168.4.1/stream (port 80)");
     Serial.println("OTA Update Web Page aktif di http://192.168.4.1/update (port 80)");
   } else {

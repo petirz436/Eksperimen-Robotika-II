@@ -498,6 +498,27 @@ File ini merupakan **Laporan Progres & Histori Log Utama** yang WAJIB dibaca dan
 | Tanggal | Isu / Error | Penyebab Utama | Solusi / Perbaikan |
 |---|---|---|---|
 | 2026-09-18 | `RLException: Unable to contact my own server at [http://192.168.0.112:38651/]` | `~/.bashrc` meng-export IP statis `192.168.0.112` & `ROS_MASTER_URI` ke IP lama yang sudah tidak aktif pada adapter Wi-Fi. | Jalankan `source /home/fathir/eksbot2/setup_env.sh` sebelum `roslaunch` untuk mengeset `ROS_MASTER_URI=http://localhost:11311` dan `ROS_IP=127.0.0.1`. |
+| 2026-12-16 | Servo kamera bergetar seperti ketahan & kadang gerak telat (*delay*) | Proses `main.py` ganda di background spam UDP `idle()`, retry UART `500 ms` saat error baud `115200`, antrian UDP `if`, dan `CAM_AUTO_MIN = 15°` stall. | Tambah `ensure_single_instance()` di `main.py`, drain UDP `while` + retry UART `80 ms` di ESP32, `CAM_RAMP_MS = 10` di Nano, `CAM_AUTO_MIN = 20°`, dan `Q/E` instan. |
+| 2026-12-16 | Encoder JGA25-370 selalu makin minus & ESP32 kadang gagal boot | ISR tanpa debounce memakai `digitalRead()` dalam `IRAM_ATTR`, serta `ENC_L_B = IO12` (*boot strapping pin*). | Pindah pin encoder ke **`27, 14, 25, 26`**, pakai `gpio_get_level()` + debounce `500 µs` + sinkronisasi arah motor aktif. |
+| 2026-12-16 | Salah satu servo gripper panas/overheat saat `0° / 180°` | Sudut `0°/180°` menabrak stopper mekanik SG90 & tekanan penuh `90°` terus-menerus. | Batas aman **`5° – 175°`** (`BUKA = 5°/175°`, `JEPIT = 85°/95°`) + kendur tipis **`1°`** setelah `600 ms` sambil tetap tahan (tanpa `detach`). |
+| 2026-12-17 | Base gagal di-lock (tertimpa `90°`), terganggu kubus di capit, & tengok kanan-kiri saat pulang | `_start_return_base` memaksa `90°`, `detect_base` membaca kubus di capit, dan tanda arah `_home_heuristic` terbalik terhadap `dtheta=(dr-dl)/WB`. | Masking zona capit di `vision.py`, pemisahan Kubus (`#1..#N`) vs `BASE`, perbaikan tanda peta + hysteresis (`25°/12°`), anti-flicker `0,8s`, klik langsung `BASE`, & kamera adaptif (`68°`, bisa dangak/nunduk hingga `20°`). |
+
+---
+
+## 🚀 Milestone Terbaru (15–17 Desember 2026)
+
+1. **Integrasi NEMA 17 + DRV8825 Mode Hybrid & PID Tracking:**
+   * Stepper lift memakai driver **DRV8825** (`D10=EN, D8=DIR, D9=STEP`) dengan Mode Hybrid (`180` Jog Naik, `179` Jog Turun, `91` Stop/Hold, `0/90` Posisi AUTO).
+   * PID steering murni + deadband halus + slew-rate limiter + panel **PID Tuner** real-time di Web HMI.
+2. **Encoder Quadrature JGA25-370 (`27, 14, 25, 26`), Monitor RPM & Balance PWM:**
+   * Odometri dead-reckoning (`234 tick/rev`), **Minimap 2D** di HMI (`Set Home (0,0)` & plot jejak), **Monitor RPM Kiri/Kanan** live, serta **Trim PWM Kiri/Kanan** + tombol **`⚡ Auto-Imbang`** yang tersimpan dan diterapkan langsung di `applyMotorControl()` ESP32.
+3. **Verifikasi Versi Firmware OTA (`ctrl-v2.5` & `cam-v2.1`):**
+   * Endpoint `GET /version` pada ESP32-CAM & ESP32-Control + transmisi `"fw"` otomatis via UDP ke kartu OTA & Telemetri Web HMI.
+4. **Vision Pemisah Kubus vs Base + Adaptive `RETURN_BASE → AT_BASE`:**
+   * `vision.py` memisahkan kandidat Kubus (`#1, #2, #3...`) dari hamparan `BASE` (kotak cyan) dan mem-mask zona kubus di dalam capit.
+   * Mode `RETURN_BASE` memadukan peta encoder menuju `Home (0,0)` dengan **full-lock kamera adaptif** (bisa dangak `+15°` atau nunduk `-15°` hingga `20°`) dan berhenti aman di `AT_BASE`.
+5. **Blackbox Video Overlay CV + CSV 47 Kolom & Laporan Pengujian ([`LAPORAN.md`](LAPORAN.md)):**
+   * Rekaman `.mp4` (640×480) kini menyertakan seluruh overlay CV/HUD; hasil uji lapangan `17 Des 2026` (`Run 1` & `Run 2`) lengkap dengan plot 4-panel, GIF animasi, dan rekomendasi tuning terdokumentasi di [`LAPORAN.md`](LAPORAN.md).
 
 ---
 

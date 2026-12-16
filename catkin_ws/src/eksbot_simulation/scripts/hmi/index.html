@@ -285,6 +285,30 @@
       <div class="hint">Mulai dari Ki=0, Kd=0 lalu naikkan Kp hingga responsif, tambah Kd untuk redam goyang, dan Ki kecil bila belok kurang pas ke tengah.</div>
     </section>
 
+    <section class="card" id="cardMotorBal">
+      <h2>Monitor RPM &amp; Balance PWM</h2>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;font-family:var(--mono)">
+        <div style="background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:6px 8px;text-align:center">
+          <div style="font-size:10px;color:var(--muted)">RPM KIRI</div>
+          <div id="rpmLVal" style="font-size:16px;font-weight:700;color:var(--t-blue)">0.0</div>
+          <div style="height:4px;background:var(--border);border-radius:2px;margin-top:4px;overflow:hidden"><div id="rpmLBar" style="height:100%;width:0%;background:#38bdf8;transition:width .15s"></div></div>
+        </div>
+        <div style="background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:6px 8px;text-align:center">
+          <div style="font-size:10px;color:var(--muted)">RPM KANAN</div>
+          <div id="rpmRVal" style="font-size:16px;font-weight:700;color:var(--t-green)">0.0</div>
+          <div style="height:4px;background:var(--border);border-radius:2px;margin-top:4px;overflow:hidden"><div id="rpmRBar" style="height:100%;width:0%;background:#10b981;transition:width .15s"></div></div>
+        </div>
+      </div>
+      <div id="rpmDiffBadge" style="font-size:11px;font-family:var(--mono);text-align:center;color:var(--muted);margin-bottom:8px">Selisih RPM: 0.0 (Imbang)</div>
+      <label class="ctl">Trim PWM Kiri <input id="trimL" type="range" min="0.50" max="1.30" step="0.01" value="1.00"><output id="oTrimL">1.00</output></label>
+      <label class="ctl">Trim PWM Kanan <input id="trimR" type="range" min="0.50" max="1.30" step="0.01" value="1.00"><output id="oTrimR">1.00</output></label>
+      <div class="row" style="margin-top:6px">
+        <button id="btnAutoBal" class="blue" title="Hitung rasio Trim otomatis dari RPM saat robot jalan lurus (tahan W)">⚡ Auto-Imbang</button>
+        <button id="btnTrimReset" style="flex:0" title="Reset Trim 1.00 / 1.00">Reset</button>
+      </div>
+      <div class="hint">Tahan <kbd>W</kbd> lalu bandingkan RPM Kiri vs Kanan. Turunkan Trim sisi yang lebih cepat (misal 0.90) atau klik <b>Auto-Imbang</b>.</div>
+    </section>
+
     <section class="card" id="cardMinimap">
       <h2>Minimap &amp; Jejak Odometri</h2>
       <canvas id="minimap" width="260" height="220" style="width:100%;height:200px;background:#0b1220;border:1px solid var(--border);border-radius:6px;display:block;margin-bottom:8px"></canvas>
@@ -304,7 +328,15 @@
           <option value="control" data-url="http://192.168.4.10/update" data-name="ESP32-Control">ESP32-Control (Motor &amp; Nano · 192.168.4.10:80)</option>
         </select>
       </div>
-      <button id="btnAutoFlash" style="width:100%;padding:10px;font-size:12px;font-weight:700;background:var(--b-green);color:var(--t-green);border:1px solid #10b98155;border-radius:6px;cursor:pointer;margin-bottom:8px">⚡ 1-Klik Compile .ino &amp; Flash OTA</button>
+        <button id="btnAutoFlash" style="width:100%;padding:10px;font-size:12px;font-weight:700;background:var(--b-green);color:var(--t-green);border:1px solid #10b98155;border-radius:6px;cursor:pointer;margin-bottom:8px">⚡ 1-Klik Compile .ino &amp; Flash OTA</button>
+      <div style="background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:6px 8px;margin-bottom:8px;font-family:var(--mono);font-size:10.5px;line-height:1.5">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:2px">
+          <span style="font-weight:700;color:var(--muted)">VERSI FIRMWARE AKTIF</span>
+          <button id="btnCheckFw" style="padding:2px 6px;font-size:10px" title="Cek versi firmware ESP32-CAM &amp; ESP32-Control sekarang">🔄 Cek</button>
+        </div>
+        <div>CAM&nbsp;&nbsp;: <span id="fwCamBadge" style="color:var(--t-blue)">-</span></div>
+        <div>CTRL&nbsp;: <span id="fwCtrlBadge" style="color:var(--t-green)">-</span></div>
+      </div>
       <div class="row">
         <a id="btnOta" class="row-link" href="http://192.168.4.1/update" target="_blank" rel="noopener">Buka Web Flash ESP32-CAM ↗</a>
       </div>
@@ -531,7 +563,7 @@ async function stopRecording() {
       "Error_X", "Error_Y", "Norm_X", "Obj_Vel_X", "Obj_Vel_Y", "Obj_Speed", "Obj_Dir",
       "Kp", "Ki", "Kd", "PID_P", "PID_I", "PID_D", "PID_Out",
       "Linear_Speed", "Angular_Speed", "Speed_Scale", "Cam_Deg", "Gripper", "Lift",
-      "Odom_X", "Odom_Y", "Odom_Deg", "Enc_L", "Enc_R", "Has_Encoder",
+      "Odom_X", "Odom_Y", "Odom_Deg", "Enc_L", "Enc_R", "RPM_L", "RPM_R", "Trim_L", "Trim_R", "Has_Encoder",
       "FPS", "Link_OK", "Battery_V", "Battery_Pct"
     ];
     const csvContent = "data:text/csv;charset=utf-8," + 
@@ -690,7 +722,7 @@ if (btnAutoFlash) {
       if (res && res.ok) {
         stEl.style.color = "#4ade80";
         stEl.textContent = `🎉 SUKSES! ${targetName} berhasil di-flash (.ino -> .bin) dan sedang reboot...`;
-        setTimeout(() => { stEl.textContent = ""; btnAutoFlash.disabled = false; }, 8000);
+        setTimeout(() => { checkFirmwareVersions(); stEl.textContent = ""; btnAutoFlash.disabled = false; }, 7500);
       } else {
         stEl.style.color = "#f87171";
         const detail = (res && (res.error || res.output)) ? String(res.error || res.output).trim() : "Server HMI tidak merespon (periksa terminal main.py)";
@@ -733,7 +765,7 @@ if (btnHmiFlash) {
       if (res.ok) {
         stEl.style.color = "#4ade80";
         stEl.textContent = `SUKSES! ${targetName} sedang reboot...`;
-        setTimeout(() => { stEl.textContent = ""; btnHmiFlash.disabled = false; }, 7000);
+        setTimeout(() => { checkFirmwareVersions(); stEl.textContent = ""; btnHmiFlash.disabled = false; }, 7000);
       } else {
         stEl.style.color = "#f87171";
         stEl.textContent = `Gagal flash (${res.status}): pastikan board menyala.`;
@@ -749,6 +781,17 @@ if (btnHmiFlash) {
       }
     }
   };
+}
+
+if ($("btnCheckFw")) $("btnCheckFw").onclick = () => { pulseButton("btnCheckFw"); checkFirmwareVersions(); };
+async function checkFirmwareVersions() {
+  try {
+    const res = await fetch("/api/fw_versions", { cache: "no-store" });
+    if (!res.ok) return;
+    const d = await res.json();
+    if ($("fwCamBadge")) $("fwCamBadge").textContent = d.cam || "-";
+    if ($("fwCtrlBadge")) $("fwCtrlBadge").textContent = d.control || "-";
+  } catch (e) {}
 }
 
 document.querySelectorAll("button").forEach((b) => b.addEventListener("mousedown", (e) => e.preventDefault()));
@@ -860,6 +903,67 @@ $("btnPidReset").onclick = async () => {
 };
 loadPidData();
 
+// ------------------------------------------------------------ Motor Balance & RPM Monitor
+function syncMotorTrimPanel(mt) {
+  if (!mt) return;
+  if ($("trimL") && mt.l !== undefined) {
+    if (document.activeElement !== $("trimL")) $("trimL").value = mt.l;
+    $("oTrimL").textContent = Number(mt.l).toFixed(2);
+  }
+  if ($("trimR") && mt.r !== undefined) {
+    if (document.activeElement !== $("trimR")) $("trimR").value = mt.r;
+    $("oTrimR").textContent = Number(mt.r).toFixed(2);
+  }
+}
+
+async function loadMotorTrimData() {
+  try {
+    const res = await fetch("/api/motor_trim");
+    if (!res.ok) return;
+    syncMotorTrimPanel(await res.json());
+  } catch (e) {}
+}
+
+function sendMotorTrimUpdate() {
+  const l = parseFloat($("trimL").value);
+  const r = parseFloat($("trimR").value);
+  $("oTrimL").textContent = l.toFixed(2);
+  $("oTrimR").textContent = r.toFixed(2);
+  post("/api/motor_trim", { l, r });
+}
+
+if ($("trimL")) $("trimL").addEventListener("input", sendMotorTrimUpdate);
+if ($("trimR")) $("trimR").addEventListener("input", sendMotorTrimUpdate);
+if ($("btnTrimReset")) {
+  $("btnTrimReset").onclick = async () => {
+    pulseButton("btnTrimReset");
+    const res = await post("/api/motor_trim", { reset: true });
+    if (res && res.motor_trim) syncMotorTrimPanel(res.motor_trim);
+    else loadMotorTrimData();
+  };
+}
+if ($("btnAutoBal")) {
+  $("btnAutoBal").onclick = async () => {
+    pulseButton("btnAutoBal");
+    if (!state) return;
+    const rl = Math.abs(state.rpm_l || 0);
+    const rr = Math.abs(state.rpm_r || 0);
+    if (rl < 15 || rr < 15) {
+      alert("Jalankan robot maju lurus (tahan W) dulu sampai RPM Kiri & Kanan terbaca >= 15 RPM!");
+      return;
+    }
+    const curL = parseFloat($("trimL").value) || 1.0;
+    const curR = parseFloat($("trimR").value) || 1.0;
+    // Turunkan sisi yang lebih cepat agar menyamai sisi yang lebih lambat
+    let newL = curL, newR = curR;
+    if (rl > rr) newL = Math.max(0.50, Math.min(1.30, Number((curL * (rr / rl)).toFixed(2))));
+    else if (rr > rl) newR = Math.max(0.50, Math.min(1.30, Number((curR * (rl / rr)).toFixed(2))));
+    const res = await post("/api/motor_trim", { l: newL, r: newR });
+    if (res && res.motor_trim) syncMotorTrimPanel(res.motor_trim);
+  };
+}
+loadMotorTrimData();
+
 // ------------------------------------------------------------ Klik lock target
 function videoRect() {
   const W = hud.clientWidth, H = hud.clientHeight;
@@ -928,6 +1032,29 @@ function updatePanel() {
   document.querySelectorAll("[data-color]").forEach((b) => b.classList.toggle("on", b.dataset.color === s.color));
   syncCrosshairPanel(s.crosshair);
   syncPidPanel(s.pid);
+  syncMotorTrimPanel(s.motor_trim);
+
+  const rpmL = Number(s.rpm_l || 0);
+  const rpmR = Number(s.rpm_r || 0);
+  const rpmDiff = Math.abs(rpmL) - Math.abs(rpmR);
+  if ($("rpmLVal")) {
+    $("rpmLVal").textContent = rpmL.toFixed(1);
+    $("rpmRVal").textContent = rpmR.toFixed(1);
+    $("rpmLBar").style.width = Math.min(100, (Math.abs(rpmL) / 320) * 100).toFixed(0) + "%";
+    $("rpmRBar").style.width = Math.min(100, (Math.abs(rpmR) / 320) * 100).toFixed(0) + "%";
+    const diffBadge = $("rpmDiffBadge");
+    if (Math.abs(rpmL) < 5 && Math.abs(rpmR) < 5) {
+      diffBadge.textContent = "Selisih RPM: 0.0 (Diam)";
+      diffBadge.style.color = "var(--muted)";
+    } else if (Math.abs(rpmDiff) <= 6) {
+      diffBadge.textContent = `Selisih: ${rpmDiff >= 0 ? "+" : ""}${rpmDiff.toFixed(1)} RPM (Imbang ✅)`;
+      diffBadge.style.color = "#4ade80";
+    } else {
+      const faster = rpmDiff > 0 ? "Kiri lebih cepat" : "Kanan lebih cepat";
+      diffBadge.textContent = `Selisih: ${rpmDiff >= 0 ? "+" : ""}${rpmDiff.toFixed(1)} RPM (${faster})`;
+      diffBadge.style.color = "#fbbf24";
+    }
+  }
 
   const liftText = s.lift === 180 ? "JOG NAIK ▲"
     : s.lift === 179 ? "JOG TURUN ▼"
@@ -939,19 +1066,25 @@ function updatePanel() {
     ["Baterai", `${bV.toFixed(1)}V (${bPct}%)`],
     ["Lin (m/s)", s.lin.toFixed(2)], ["Ang (rad/s)", s.ang.toFixed(2)],
     ["Speed", Math.round(s.speed_scale * 100) + "%"], ["Warna", s.color],
-    ["Gripper", s.grip + "° " + (s.grip <= 45 ? "JEPIT" : "BUKA")], ["Lift", liftText],
+    ["Gripper", s.grip + "° " + (s.grip > 45 ? "JEPIT" : "BUKA")], ["Lift", liftText],
     ["Kamera", (s.cam !== undefined ? s.cam : 90) + "°"],
     ["PID (P/I/D)", `${pidT[0].toFixed(2)} / ${pidT[1].toFixed(2)} / ${pidT[2].toFixed(2)}`],
     ["Odom (X, Y)", `${(s.odom_x || 0).toFixed(2)}m, ${(s.odom_y || 0).toFixed(2)}m`],
     ["Heading (θ)", `${(s.odom_deg || 0).toFixed(1)}°`],
     ["Encoder (L/R)", `${s.enc_l || 0} / ${s.enc_r || 0} (${s.has_encoder ? "ENC" : "EST"})`],
+    ["RPM (L/R)", `${rpmL.toFixed(1)} / ${rpmR.toFixed(1)} RPM`],
     ["Base", s.base_found ? `TERDETEKSI (${(s.base_aspect || 0).toFixed(1)}x)` : "-"],
     ["Gerak Objek", s.obj_speed > 18 ? `${s.obj_speed.toFixed(0)} px/s [${s.obj_dir}]` : "DIAM"],
     ["Err X", s.err_x + " px"], ["Norm X", s.norm_x.toFixed(2)],
     ["Area", s.area], ["Kandidat", s.targets.length],
     ["Aim", s.aim.join(", ")], ["Frame", s.frame.join("x")],
+    ["FW CAM", s.fw_cam || "-"],
+    ["FW Control", s.fw_ctrl || "-"],
     ["Blackbox", isRecording ? "REC ACTIVE" : "STANDBY"]
   ].map(([k, v]) => `<span>${k}</span><span>${v}</span>`).join("");
+
+  if ($("fwCamBadge") && s.fw_cam && s.fw_cam !== "-") $("fwCamBadge").textContent = s.fw_cam;
+  if ($("fwCtrlBadge") && s.fw_ctrl && s.fw_ctrl !== "-") $("fwCtrlBadge").textContent = s.fw_ctrl;
 
   // Record Telemetry Row to Blackbox Buffer
   if (isRecording) {
@@ -970,7 +1103,8 @@ function updatePanel() {
       s.err_x, s.err_y, s.norm_x, s.obj_vel_x || 0, s.obj_vel_y || 0, s.obj_speed || 0, s.obj_dir || "STILL",
       pidCfg.kp || 0, pidCfg.ki || 0, pidCfg.kd || 0, pidT[0], pidT[1], pidT[2], pidT[3],
       s.lin, s.ang, s.speed_scale, s.cam !== undefined ? s.cam : 90, s.grip, s.lift,
-      s.odom_x || 0, s.odom_y || 0, s.odom_deg || 0, s.enc_l || 0, s.enc_r || 0, s.has_encoder ? "1" : "0",
+      s.odom_x || 0, s.odom_y || 0, s.odom_deg || 0, s.enc_l || 0, s.enc_r || 0, rpmL, rpmR,
+      s.motor_trim ? s.motor_trim.l : 1, s.motor_trim ? s.motor_trim.r : 1, s.has_encoder ? "1" : "0",
       s.fps, s.link ? "1" : "0", bV, bPct
     ]);
   }
@@ -1163,7 +1297,7 @@ function drawHUD() {
     : s.lift === 91 ? "HOLD"
     : (s.lift > 45 ? "ATAS" : "BAWAH");
   label("LIN " + s.lin.toFixed(2) + "  ANG " + s.ang.toFixed(2) + "  SPD " + Math.round(s.speed_scale * 100) + "%", 10, H - 50, "#fff");
-  label("GRIP " + (s.grip <= 45 ? "JEPIT" : "BUKA") + "  LIFT " + hudLift + "  CAM " + (s.cam !== undefined ? s.cam : 90) + "°  ERR " + s.err_x, 10, H - 28, "#fff");
+  label("GRIP " + (s.grip > 45 ? "JEPIT" : "BUKA") + "  LIFT " + hudLift + "  CAM " + (s.cam !== undefined ? s.cam : 90) + "°  ERR " + s.err_x, 10, H - 28, "#fff");
   label("H = legenda", W - 10, H - 28, "#bbb", "right");
 
   // Event singkat

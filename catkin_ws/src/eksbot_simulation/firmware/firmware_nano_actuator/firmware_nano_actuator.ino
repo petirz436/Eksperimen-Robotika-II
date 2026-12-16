@@ -35,6 +35,16 @@
 #define SERVO_SAPU_PIN 5   // Pin Servo Penyapu
 // 1 = arah kanan dibalik (180 - grip) agar menjepit simetris, 0 = searah
 #define GRIP_R_INVERT 1
+// Batas aman sudut fisik SG90 (toleransi 5°: 0° -> 5°, 180° -> 175°)
+#define GRIP_SAFE_MIN_DEG 5
+#define GRIP_SAFE_MAX_DEG 175
+// Offset kalibrasi halus per sisi (derajat) jika pemasangan horn kiri/kanan sedikit beda
+#define GRIP_L_OFFSET 0
+#define GRIP_R_OFFSET 0
+// Proteksi Anti-Stall Gripper: setelah jepit (ms), kendurkan tipis 1° sambil TETAP TAHAN (tanpa detach)
+// agar capit tidak berubah bila kesenggol sekaligus tidak over-squeeze
+#define GRIP_MOVE_MS 600UL       // Durasi aktif gerak gripper menuju target (ms)
+#define GRIP_RELAX_DEG 1         // Kendurkan tipis (1°) setelah jepit (85/95 -> 84/96) sambil tetap tahan
 
 // Pin Driver Stepper DRV8825 (NEMA 17)
 // Pin Enable DRV8825 (Active LOW: LOW = aktif, HIGH = mati)
@@ -79,8 +89,11 @@ Servo servoGripR;
 int currentCamAngle = 90;                   // Posisi aktual servo kamera
 int targetCamAngle = 90;                    // Target posisi servo kamera
 int currentLiftAngle = LIFT_JOG_STOP_CODE;  // Default stop/hold di posisi awal
-int currentGripAngle = 0;                   // Default posisi tertutup
+int currentGripAngle = 85;                  // Default posisi tertutup rapat (85 = JEPIT, 5 = BUKA)
 int lastWrittenGrip = -1;                   // Cegah tulis ulang servo gripper jika tidak berubah
+bool gripAttached = false;
+bool gripRelaxed = false;
+unsigned long lastGripMoveMs = 0;
 
 char rxBuffer[64];
 uint8_t rxIndex = 0;
@@ -114,13 +127,22 @@ void applyActuators(int cam, int lift, int grip) {
     targetStepperPos = map(currentLiftAngle, 0, 180, 0, STEPPER_MAX_STEPS);
   }
 
-  // 3. Eksekusi Gripper Kiri & Kanan hanya bila nilai berubah (kurangi jitter Timer1)
-  if (currentGripAngle != lastWrittenGrip) {
-    lastWrittenGrip = currentGripAngle;
-    int gripL = currentGripAngle;
-    int gripR = GRIP_R_INVERT ? (180 - currentGripAngle) : currentGripAngle;
+  // 3. Eksekusi Gripper Kiri & Kanan dengan batas aman & auto-attach saat nilai berubah
+  int safeGrip = constrain(currentGripAngle, GRIP_SAFE_MIN_DEG, GRIP_SAFE_MAX_DEG);
+  if (safeGrip != lastWrittenGrip) {
+    lastWrittenGrip = safeGrip;
+    if (!gripAttached) {
+      servoGripL.attach(SERVO_GRIP_L_PIN);
+      servoGripR.attach(SERVO_GRIP_R_PIN);
+      gripAttached = true;
+    }
+    int gripL = constrain(safeGrip + GRIP_L_OFFSET, GRIP_SAFE_MIN_DEG, GRIP_SAFE_MAX_DEG);
+    int baseR = GRIP_R_INVERT ? (180 - safeGrip) : safeGrip;
+    int gripR = constrain(baseR + GRIP_R_OFFSET, GRIP_SAFE_MIN_DEG, GRIP_SAFE_MAX_DEG);
     servoGripL.write(gripL);
     servoGripR.write(gripR);
+    lastGripMoveMs = millis();
+    gripRelaxed = false;
   }
 }
 
@@ -175,6 +197,7 @@ void setup() {
   setStepperEnable(STEPPER_HOLD_COIL != 0);
   servoGripL.attach(SERVO_GRIP_L_PIN);
   servoGripR.attach(SERVO_GRIP_R_PIN);
+  gripAttached = true;
 
   // Set Posisi Default Awal
   servoCam.write(currentCamAngle);
@@ -211,6 +234,19 @@ void loop() {
       lastCamRampMs = nowMs;
       currentCamAngle += (currentCamAngle < targetCamAngle) ? 1 : -1;
       servoCam.write(currentCamAngle);
+    }
+  }
+
+  // 2b. Proteksi Anti-Stall Servo Gripper: kendur tipis 1° setelah jepit & TETAP TAHAN (tanpa detach)
+  if (gripAttached && !gripRelaxed && (millis() - lastGripMoveMs >= GRIP_MOVE_MS)) {
+    gripRelaxed = true;
+    if (lastWrittenGrip > 45 && GRIP_RELAX_DEG > 0) {
+      int relaxVal = constrain(lastWrittenGrip - GRIP_RELAX_DEG, GRIP_SAFE_MIN_DEG, GRIP_SAFE_MAX_DEG);
+      int gripL = constrain(relaxVal + GRIP_L_OFFSET, GRIP_SAFE_MIN_DEG, GRIP_SAFE_MAX_DEG);
+      int baseR = GRIP_R_INVERT ? (180 - relaxVal) : relaxVal;
+      int gripR = constrain(baseR + GRIP_R_OFFSET, GRIP_SAFE_MIN_DEG, GRIP_SAFE_MAX_DEG);
+      servoGripL.write(gripL);
+      servoGripR.write(gripR);
     }
   }
 

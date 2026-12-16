@@ -26,6 +26,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import cv2 as cv
@@ -179,7 +180,7 @@ class VideoRecorder:
         draw_lbl(f"{fps:.1f} FPS | {bv:.1f}V ({bp}%)", W - 6, 6, (100, 217, 76), "right")
 
         grip_v = int(t.get("grip", 0))
-        grip_s = "JEPIT" if grip_v <= 45 else "BUKA"
+        grip_s = "JEPIT" if grip_v > 45 else "BUKA"
         lift_v = int(t.get("lift", 91))
         lift_s = "JOG+" if lift_v == 180 else ("JOG-" if lift_v == 179 else ("HOLD" if lift_v == 91 else ("UP" if lift_v > 45 else "DN")))
         pid_t = t.get("pid_terms") or [0, 0, 0, 0]
@@ -332,6 +333,34 @@ class HMIServer:
                     return self._send(200, {"active": "RED", "ranges": {}})
                 if path == "/api/pid":
                     return self._send(200, server.controller.get_pid())
+                if path == "/api/motor_trim":
+                    return self._send(200, server.controller.get_motor_trim())
+                if path == "/api/fw_versions":
+                    def _fetch_ver(url):
+                        try:
+                            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                            with opener.open(url, timeout=1.2) as r:
+                                d = json.loads(r.read().decode("utf-8", errors="ignore"))
+                                fw = str(d.get("fw", "")).strip()
+                                bld = str(d.get("build", "")).strip()
+                                return f"{fw} ({bld})" if bld else (fw or "OK")
+                        except Exception:
+                            return None
+
+                    cam_v = _fetch_ver("http://192.168.4.1/version")
+                    ctrl_v = _fetch_ver("http://192.168.4.10/version")
+                    robot = getattr(server.controller, "robot", None)
+                    if robot is not None:
+                        if cam_v:
+                            robot.fw_cam = cam_v
+                        if ctrl_v:
+                            robot.fw_ctrl = ctrl_v
+                        elif getattr(robot, "fw_ctrl", "-") not in ("-", ""):
+                            ctrl_v = robot.fw_ctrl
+                    return self._send(200, {
+                        "cam": cam_v or (getattr(robot, "fw_cam", "-") if robot else "-"),
+                        "control": ctrl_v or "-",
+                    })
                 if path == "/api/ota_info":
                     return self._send(200, {
                         "targets": [
@@ -484,6 +513,10 @@ class HMIServer:
                     if body.get("reset"):
                         return self._send(200, {"ok": True, "pid": ctrl.reset_pid()})
                     return self._send(200, {"ok": True, "pid": ctrl.set_pid(body)})
+                if path == "/api/motor_trim":
+                    if body.get("reset"):
+                        return self._send(200, {"ok": True, "motor_trim": ctrl.reset_motor_trim()})
+                    return self._send(200, {"ok": True, "motor_trim": ctrl.set_motor_trim(body)})
                 if path == "/api/stream_pause":
                     paused = bool(body.get("paused", True))
                     duration = body.get("duration")
