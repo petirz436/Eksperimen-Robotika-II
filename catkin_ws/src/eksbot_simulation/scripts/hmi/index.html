@@ -1073,7 +1073,9 @@ function updatePanel() {
     ["Heading (θ)", `${(s.odom_deg || 0).toFixed(1)}°`],
     ["Encoder (L/R)", `${s.enc_l || 0} / ${s.enc_r || 0} (${s.has_encoder ? "ENC" : "EST"})`],
     ["RPM (L/R)", `${rpmL.toFixed(1)} / ${rpmR.toFixed(1)} RPM`],
-    ["Base", s.base_found ? `TERDETEKSI (${(s.base_aspect || 0).toFixed(1)}x)` : "-"],
+    ["Base", s.base_found ? `TERDETEKSI${s.base_yellow_verified ? " +Y✅" : ""} (${(s.base_aspect || 0).toFixed(1)}x)` : "-"],
+    ["Optical Flow", `${(s.flow_dx || 0).toFixed(1)} px${s.pivot_boost ? " [BOOST⚡]" : ""}`],
+    ["Return Stage", s.return_stage || "-"],
     ["Gerak Objek", s.obj_speed > 18 ? `${s.obj_speed.toFixed(0)} px/s [${s.obj_dir}]` : "DIAM"],
     ["Err X", s.err_x + " px"], ["Norm X", s.norm_x.toFixed(2)],
     ["Area", s.area], ["Kandidat", s.targets.length],
@@ -1234,7 +1236,7 @@ function drawHUD() {
     const [x, y, w, h] = s.base_bbox;
     ctx.strokeStyle = "#00e5ff"; ctx.lineWidth = 2.5;
     ctx.strokeRect(X(x), Y(y), w * r.s, h * r.s);
-    label(`BASE ${s.color} (${(s.base_aspect || 0).toFixed(1)}x)`, X(x), Y(y) - 19, "#00e5ff");
+    label(`BASE ${s.color}${s.base_yellow_verified ? "+Y" : ""} (${(s.base_aspect || 0).toFixed(1)}x)`, X(x), Y(y) - 19, "#00e5ff");
   }
 
   // Kandidat warna (belum lock)

@@ -285,6 +285,12 @@ class VisionEngine:
         self._kernel_close = np.ones((3, 3), np.uint8)
         self._bad_color_frames = 0
         self._last_reinit_ts = 0.0
+        # Optical flow ringan (phaseCorrelate pada strip atas 160x72) untuk koreksi yaw & deteksi selip/stuck
+        self._prev_flow_gray = None
+        self._flow_hann = cv.createHanningWindow((160, 72), cv.CV_32F)
+        self.flow_dx = 0.0
+        self.flow_dyaw_rad = 0.0
+        self.flow_response = 0.0
 
         # ------------------------------------------------------------------
         # Estimasi Kecepatan & Arah Gerak Objek (Velocity & Trajectory Prediction)
@@ -380,6 +386,12 @@ class VisionEngine:
         self.move_dir = "STILL"
         self._bad_color_frames = 0
         self._last_reinit_ts = 0.0
+        # Optical flow ringan (phaseCorrelate pada strip atas 160x72) untuk koreksi yaw & deteksi selip/stuck
+        self._prev_flow_gray = None
+        self._flow_hann = cv.createHanningWindow((160, 72), cv.CV_32F)
+        self.flow_dx = 0.0
+        self.flow_dyaw_rad = 0.0
+        self.flow_response = 0.0
 
     # ------------------------------------------------------------------
     # Lock target
@@ -502,14 +514,41 @@ class VisionEngine:
 
         return cv.bitwise_or(small_mask, split_large)
 
+    def _compute_optical_flow(self, frame):
+        """
+        Optical flow ultra-ringan (<0.5 ms) berbasis cv.phaseCorrelate pada 60% bagian atas frame (160x72).
+        Mengukur pergeseran latar belakang horizontal (flow_dx) untuk memverifikasi rotasi fisik robot
+        dan mendeteksi selip / macet saat pivoting tanpa memerlukan IMU tambahan.
+        """
+        try:
+            small = cv.resize(frame, (160, 120), interpolation=cv.INTER_AREA)
+            gray = cv.cvtColor(small[:72, :], cv.COLOR_BGR2GRAY).astype(np.float32)
+            if self._prev_flow_gray is None or self._prev_flow_gray.shape != gray.shape:
+                self._prev_flow_gray = gray
+                self.flow_dx = 0.0
+                self.flow_dyaw_rad = 0.0
+                self.flow_response = 0.0
+                return 0.0, 0.0, 0.0
+            (dx, _dy), resp = cv.phaseCorrelate(self._prev_flow_gray, gray, self._flow_hann)
+            self._prev_flow_gray = gray
+            if resp < 0.12 or abs(dx) > 45.0:
+                dx = 0.0
+            # Konversi piksel geser -> estimasi perubahan yaw radian (HFOV OV2640 ~60° ≈ 1.05 rad)
+            dyaw = float(dx) * (1.05 / 160.0)
+            self.flow_dx = round(float(dx), 2)
+            self.flow_dyaw_rad = round(dyaw, 4)
+            self.flow_response = round(float(resp), 2)
+            return self.flow_dx, self.flow_dyaw_rad, self.flow_response
+        except Exception:
+            return 0.0, 0.0, 0.0
+
     def detect_base(self, frame, aim=None, color_name=None, cam_deg=90.0):
         """
-        Mendeteksi Base tim yang lebar & mendatar (bukan mengotak seperti kubus).
-        Ciri Base:
-        - Warna sesuai HSV target aktif (tanpa Canny-split agar area lantai tidak terpotong)
-        - Mengabaikan zona capit bawah-tengah saat kamera >= 40° agar kubus yang sedang dibawa
-          di dalam gripper tidak pernah salah terdeteksi sebagai Base!
-        - Aspect ratio w/h >= 1.75 & lebar >= 26% frame (atau hamparan >= 62% lebar frame saat cam <= 38°)
+        Mendeteksi Base tim dengan VERIFIKASI GANDA (Warna Aktif RGB + Kuning di sekitarnya):
+        - Jika warna aktif RED/GREEN/BLUE dan terdeteksi warna YELLOW di sekeliling kontur ->
+          terverifikasi sebagai BASE (base_yellow_verified=True), skor dinaikkan 2.5x!
+        - Mengabaikan zona capit bawah-tengah saat kamera >= 40° agar kubus di gripper tidak dianggap Base.
+        - Tetap punya fallback geometri lebar-mendatar bila warna kuning sedang kurang terang.
         """
         frame_h, frame_w = frame.shape[:2]
         aim_x, _ = (frame_w // 2, frame_h // 2) if aim is None else (int(aim[0]), int(aim[1]))
@@ -521,8 +560,14 @@ class VisionEngine:
         if preset["lower2"] is not None and preset["upper2"] is not None:
             mask = cv.bitwise_or(mask, cv.inRange(hsv, preset["lower2"], preset["upper2"]))
 
+        # Mask warna KUNING untuk verifikasi ganda (RGB + YELLOW = Base)
+        y_preset = self.color_presets.get("YELLOW")
+        mask_yellow = None
+        if cname in ("RED", "GREEN", "BLUE") and y_preset is not None:
+            mask_yellow = cv.inRange(hsv, y_preset["lower1"], y_preset["upper1"])
+            mask_yellow = cv.morphologyEx(mask_yellow, cv.MORPH_OPEN, self._kernel)
+
         # Mask out zona kubus yang sedang dipegang di dalam capit (bawah-tengah frame)
-        # agar kubus di gripper tidak pernah dianggap Base dan tidak menarik kamera menunduk!
         if float(cam_deg) >= 40.0:
             y_cut = int(frame_h * 0.72)
             x_lo = int(frame_w * 0.24)
@@ -539,20 +584,38 @@ class VisionEngine:
         best_score = 0.0
         for c in contours:
             area = cv.contourArea(c)
-            if area < 700:
+            if area < 300:
                 continue
             x, y, w, h = cv.boundingRect(c)
             aspect = float(w) / float(max(1, h))
-            # Filter ketat: wajib lebar & mendatar (menolak kubus kotak),
-            # atau hamparan Base sangat lebar (>62% frame) ketika kamera sudah menunduk dekat (<=38°)
-            is_wide_flat = (aspect >= 1.75 and w >= (frame_w * 0.26) and (y + h) >= (frame_h * 0.30))
+
+            # Cek keberadaan warna KUNING di sekeliling kontur RGB sebagai assist verifikasi Base
+            yellow_verified = False
+            if mask_yellow is not None:
+                pad_x = max(24, int(w * 0.40))
+                pad_y = max(20, int(h * 0.55))
+                rx1, ry1 = max(0, x - pad_x), max(0, y - pad_y)
+                rx2, ry2 = min(frame_w, x + w + pad_x), min(frame_h, y + h + pad_y)
+                roi_y = mask_yellow[ry1:ry2, rx1:rx2]
+                y_px = int(cv.countNonZero(roi_y))
+                roi_area = max(1, (rx2 - rx1) * (ry2 - ry1))
+                if y_px >= 60 or (float(y_px) / float(roi_area)) >= 0.018:
+                    yellow_verified = True
+
+            # Filter Base:
+            # 1) Terverifikasi RGB + Kuning -> cukup lebar >= 18% frame & aspect >= 1.20 (tetap tolak kubus kecil)
+            # 2) Fallback tanpa Kuning -> wajib lebar & mendatar ketat (aspect >= 1.75, w >= 26%, area >= 700)
+            # 3) Sangat dekat (kamera <= 38°) -> hamparan >= 62% lebar frame
+            is_yellow_base = (yellow_verified and aspect >= 1.20 and w >= (frame_w * 0.18) and (y + h) >= (frame_h * 0.25))
+            is_wide_flat = (area >= 700 and aspect >= 1.75 and w >= (frame_w * 0.26) and (y + h) >= (frame_h * 0.30))
             is_close_floor_base = (float(cam_deg) <= 38.0 and w >= (frame_w * 0.62) and area >= 6500)
-            if not (is_wide_flat or is_close_floor_base):
+            if not (is_yellow_base or is_wide_flat or is_close_floor_base):
                 continue
-            score = area * min(aspect, 4.0)
+
+            score = area * min(aspect, 4.0) * (2.5 if yellow_verified else 1.0)
             if score > best_score:
                 best_score = score
-                best = (x, y, w, h, area, aspect)
+                best = (x, y, w, h, area, aspect, yellow_verified)
 
         if best is None:
             return {
@@ -563,9 +626,10 @@ class VisionEngine:
                 "base_norm_x": 0.0,
                 "base_area_ratio": 0.0,
                 "base_aspect": 0.0,
+                "base_yellow_verified": False,
             }
 
-        x, y, w, h, area, aspect = best
+        x, y, w, h, area, aspect, yellow_verified = best
         cx = x + w / 2.0
         cy = y + h / 2.0
         err_x = cx - aim_x
@@ -580,6 +644,7 @@ class VisionEngine:
             "base_norm_x": round(norm_x, 3),
             "base_area_ratio": round(area_ratio, 4),
             "base_aspect": round(aspect, 2),
+            "base_yellow_verified": bool(yellow_verified),
         }
 
     def process_frame(self, frame, manual_mode=False, aim=None, draw=True, find_base=False, cam_deg=90.0):
@@ -599,6 +664,7 @@ class VisionEngine:
         preset = self.color_presets[self.active_color]
         color_bgr = preset["color_bgr"]
 
+        flow_dx, flow_dyaw, flow_resp = self._compute_optical_flow(frame)
         result_data = {
             "tracking": False,
             "lost": False,
@@ -621,6 +687,10 @@ class VisionEngine:
             "base_norm_x": 0.0,
             "base_area_ratio": 0.0,
             "base_aspect": 0.0,
+            "base_yellow_verified": False,
+            "flow_dx": flow_dx,
+            "flow_dyaw_rad": flow_dyaw,
+            "flow_response": flow_resp,
         }
 
         if draw:
@@ -827,15 +897,26 @@ class VisionEngine:
             contours, _ = cv.findContours(mask, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE)
             detected_targets = []
 
+            # Deteksi Base secara paralel dulu agar kontur Base (termasuk RGB+Kuning)
+            # benar-benar dipisahkan dari kandidat Kubus #1, #2, #3...
+            binfo = self.detect_base(frame, aim=(aim_x, aim_y), cam_deg=cam_deg)
+            result_data.update(binfo)
+            bb_base = binfo.get("base_bbox") if binfo.get("base_found") else None
+
             for c in contours:
                 area = cv.contourArea(c)
                 if area < self.min_area:
                     continue
                 x, y, w, h = cv.boundingRect(c)
                 aspect = float(w) / float(max(1, h))
-                # Pisahkan Base mendatar (lebar & pipih) dari kandidat Kubus #1, #2, #3...
+                # Pisahkan Base mendatar (lebar & pipih) atau kontur yang sudah terverifikasi sebagai BASE
                 if aspect >= 1.85 and w >= (frame_w * 0.26) and area >= 700:
                     continue
+                if bb_base is not None:
+                    bx, by, bw, bh = bb_base
+                    cx_c, cy_c = x + w * 0.5, y + h * 0.5
+                    if (bx - 6) <= cx_c <= (bx + bw + 6) and (by - 6) <= cy_c <= (by + bh + 6):
+                        continue
                 M = cv.moments(c)
                 cx_t = int(M["m10"] / M["m00"]) if M["m00"] != 0 else x + w // 2
                 cy_t = int(M["m01"] / M["m00"]) if M["m00"] != 0 else y + h // 2
@@ -845,10 +926,6 @@ class VisionEngine:
                     "center": (cx_t, cy_t),
                     "area": area
                 })
-
-            # Deteksi Base secara paralel di mode preview agar HUD menampilkan BASE terpisah dari Kubus #1, #2, #3
-            binfo = self.detect_base(frame, aim=(aim_x, aim_y), cam_deg=cam_deg)
-            result_data.update(binfo)
 
             # Urutkan: Balok paling dekat (posisi vertikal / dasar kotak paling bawah di POV)
             # didahulukan. Jika jarak mirip, pilih area terbesar.

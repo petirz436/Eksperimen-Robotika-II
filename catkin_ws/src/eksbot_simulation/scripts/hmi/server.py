@@ -21,6 +21,7 @@ Endpoint:
 
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -212,6 +213,35 @@ class VideoRecorder:
             self.writer.write(frame_to_write)
             self.frames_written += 1
 
+    @staticmethod
+    def convert_to_h264(filepath):
+        """Konversi pasca-rekam MP4 ke H.264 (yuv420p + faststart) agar bisa langsung dikirim di WA & preview Google Drive."""
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if not ffmpeg_bin or not filepath or not os.path.isfile(filepath):
+            return False
+        tmp_path = f"{filepath}.h264.mp4"
+        try:
+            res = subprocess.run(
+                [
+                    ffmpeg_bin, "-y", "-i", filepath,
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                    "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+                    "-an", tmp_path,
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=90,
+            )
+            if res.returncode == 0 and os.path.isfile(tmp_path) and os.path.getsize(tmp_path) > 1000:
+                os.replace(tmp_path, filepath)
+                return True
+        except Exception:
+            pass
+        if os.path.isfile(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        return False
+
     def stop(self):
         with self._lock:
             if not self.is_recording:
@@ -221,12 +251,15 @@ class VideoRecorder:
                 self.writer.release()
                 self.writer = None
             dur = round(time.time() - self.start_time, 1)
-            print(f"[RECORDER] Selesai merekam: {self.filename} ({self.frames_written} frame, {dur}s)")
+            ok_h264 = self.convert_to_h264(self.filepath)
+            tag = " [H.264/WA+Drive OK]" if ok_h264 else ""
+            print(f"[RECORDER] Selesai merekam: {self.filename} ({self.frames_written} frame, {dur}s){tag}")
             return {
                 "filename": self.filename,
                 "filepath": self.filepath,
                 "duration_s": dur,
                 "frames": self.frames_written,
+                "h264": ok_h264,
             }
 
 

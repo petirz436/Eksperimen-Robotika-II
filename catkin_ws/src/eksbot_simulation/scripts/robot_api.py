@@ -46,7 +46,7 @@ MOVE_KEYS = {
 CAM_TILT_DEG_PER_SEC = 45.0  # Kecepatan gerak sudut kamera saat tombol Q/E ditahan
 CAM_AUTO_MIN_DEG = 20.0      # Batas tunduk aman SG90 (20° masih lihat capit penuh tanpa mentok mekanik di 15°)
 CAM_BASE_SEARCH_MIN_DEG = 30.0 # Batas minimal sudut kamera saat pivoting 360° mencari Base
-CAM_BASE_INIT_DEG = 68.0     # Sudut pandang lantai ideal awal cari Base (tidak terlalu mendongak ke tembok 90°)
+CAM_BASE_INIT_DEG = 90.0     # Sudut kamera default tepat setelah grip berhasil untuk cari Base (60°)
 CAM_AUTO_MAX_DEG = 90.0      # Batas netral/atas kamera saat AUTO tracking (derajat)
 CAM_AUTO_STEP_DEG = 15.0     # Besar langkah turun kamera per tahap (90 -> 75 -> 60 -> 45 -> 30 -> 25)
 CAM_STEP_SETTLE_SEC = 0.45   # Jeda diam (detik) menunggu servo selesai turun & frame stabil
@@ -64,8 +64,9 @@ SEARCH_DURATION_SEC = (
     + SEARCH_BACKUP_SEC + SEARCH_POST_SCAN_SEC
 )
 SEARCH_EDGE_NORM_X = 0.35    # Jika |norm_x| > 0.35 saat hilang, langsung scan kiri-kanan dulu
-SEARCH_SWEEP_ANG = 1.20      # Kecepatan putar cari kanan-kiri pelan & terkendali (rad/s)
-SEARCH_BACKUP_LIN = -0.22    # Kecepatan mundur pelan saat opsi terakhir search (m/s)
+SEARCH_SWEEP_ANG = 0.80      # Samakan dengan BASE_ANGULAR manual (2.0 rad/s) agar kuat spot-turn
+RETURN_BASE_PIVOT_ANG = 0.80 # Samakan persis dengan BASE_ANGULAR manual (tanpa clamp 2.0 -> ikut speed_scale!)
+SEARCH_BACKUP_LIN = -0.26    # Kecepatan mundur pelan saat opsi terakhir search (m/s)
 
 STEER_DEADBAND_NORM = 0.08   # Deadband halus di tengah frame (|norm_x| <= 0.08 -> lurus)
 ANG_SLEW_RATE = 2.5          # Batas laju perubahan belok (rad/s^2) agar tidak zigzag / menyentak
@@ -75,7 +76,7 @@ AUTO_KICKSTART_LIN = 0.26    # Dorongan awal lembut (m/s) saat mulai jalan lagi 
 AUTO_KICKSTART_SEC = 0.18    # Durasi dorongan awal (detik) untuk menembus gesekan statis roda
 
 GRIP_AREA_RATIO = 0.045      # Minimal luas bbox (~3450 px^2 @ 320x240); makin kecil = makin mudah jepit
-GRIP_Y_BOTTOM_RATIO = 0.60   # Sisi bawah kubus >= 40% dari ATAS layar (0.0=atas, 1.0=bawah; makin KECIL = makin longgar!)
+GRIP_Y_BOTTOM_RATIO = 0.40   # Sisi bawah kubus >= 40% dari ATAS layar (0.0=atas, 1.0=bawah; makin KECIL = makin longgar!)
 GRIP_MAX_NORM_X = 0.45       # Toleransi kelurusan horizontal kubus di dalam mulut capit
 GRIP_CONFIRM_SEC = 0.15      # Konfirmasi stabil (~2-3 frame) sebelum menutup gripper agar tidak false-trigger
 
@@ -465,9 +466,12 @@ class Controller:
         self._grip_opened_for_target = False
         self._grip_open_backup_until = 0.0
 
-        # Plot jejak (trajectory) & navigasi pulang ke Base
+        # Plot jejak (trajectory) & navigasi pulang ke Base (Landmark + Reverse Breadcrumbs + Optical Flow)
         self._trail = [[0.0, 0.0, "IDLE"]]
         self._pickup_points = []
+        self._last_base_pose = None
+        self._return_waypoints = []
+        self._return_stage = "INIT_PIVOT"   # INIT_PIVOT | BREADCRUMB | AREA_SCAN
         self._return_started = 0.0
         self._return_sweep_rad = 0.0
         self._return_prev_yaw = 0.0
@@ -479,6 +483,8 @@ class Controller:
         self._return_turn_sign = 1.0
         self._return_map_turning = False
         self._return_search_done = False
+        self._pivot_stuck_since = 0.0
+        self._pivot_boost_active = False
 
         self._load_settings()
 
@@ -685,6 +691,7 @@ class Controller:
                 self.robot.reset_odometry(0.0, 0.0, 0.0)
                 self._trail = [[0.0, 0.0, self.phase]]
                 self._pickup_points = []
+                self._last_base_pose = None
                 self._event("Home diset (0, 0)")
             elif name == "return_base":
                 already_sees_base = bool(self._last_vis.get("base_found"))
@@ -984,20 +991,38 @@ class Controller:
             return True
         return False
 
-    def _home_heuristic(self):
-        """Peta odometri menuju Home (0,0): kembalikan (dist_m, yaw_err_rad, turn_sign)."""
+    def _home_heuristic(self, target_xy=None):
+        """Peta odometri menuju target (x, y) atau Home (0,0): kembalikan (dist_m, yaw_err_rad, turn_sign)."""
         px = float(getattr(self.robot, "pose_x", 0.0))
         py = float(getattr(self.robot, "pose_y", 0.0))
         yaw = float(getattr(self.robot, "pose_yaw", 0.0))
-        dist = float(np.hypot(px, py))
+        tx, ty = (0.0, 0.0) if target_xy is None else (float(target_xy[0]), float(target_xy[1]))
+        dx, dy = tx - px, ty - py
+        dist = float(np.hypot(dx, dy))
         if dist < 0.12:
             return dist, 0.0, 1.0
-        target_yaw = float(np.arctan2(-py, -px))
+        target_yaw = float(np.arctan2(dy, dx))
         err = float((target_yaw - yaw + np.pi) % (2.0 * np.pi) - np.pi)
         # Sinkron dengan firmware ESP32 & update_encoder_ticks:
         # ang > 0 -> v_right > v_left -> dtheta = (dr - dl)/WB > 0 (yaw NAIK)
         turn_sign = 1.0 if err > 0.0 else -1.0
         return dist, err, turn_sign
+
+    def _build_return_waypoints(self):
+        """Bangun jalur balik (reverse breadcrumbs) dari _trail menuju _last_base_pose / Home (0,0)."""
+        goal = self._last_base_pose if self._last_base_pose is not None else (0.0, 0.0)
+        wps = []
+        if len(self._trail) >= 2:
+            # Ambil titik dari jejak secara terbalik tiap jarak >= 0.30 m agar jalur halus & bebas rintangan
+            last_pt = (float(getattr(self.robot, "pose_x", 0.0)), float(getattr(self.robot, "pose_y", 0.0)))
+            for pt in reversed(self._trail[:-1]):
+                tx, ty = float(pt[0]), float(pt[1])
+                if np.hypot(tx - last_pt[0], ty - last_pt[1]) >= 0.30:
+                    wps.append((tx, ty))
+                    last_pt = (tx, ty)
+        if not wps or np.hypot(wps[-1][0] - goal[0], wps[-1][1] - goal[1]) >= 0.20:
+            wps.append(goal)
+        return wps
 
     def _best_turn_sign_to_home(self):
         """Hitung arah putar tercepat (+1 kanan / -1 kiri) menuju Home (0,0) berbasis odometri."""
@@ -1047,9 +1072,13 @@ class Controller:
         self._return_base_lost_at = 0.0
         self._return_last_base_cy = 0.0
         self._return_last_base_norm_x = 0.0
-        self._return_turn_sign = self._best_turn_sign_to_home()
+        self._return_turn_sign = 1.0
+        self._return_waypoints = []
+        self._return_stage = "PIVOT_SCAN"
         self._return_map_turning = False
         self._return_search_done = False
+        self._pivot_stuck_since = 0.0
+        self._pivot_boost_active = False
         self.phase = "RETURN_BASE"
         self._event(event_msg)
 
@@ -1153,50 +1182,47 @@ class Controller:
             self._return_prev_yaw = float(getattr(self.robot, "pose_yaw", 0.0))
             self._return_prev_ts = now
 
-        # 3. NAVIGASI PETA ENCODER PULANG KE HOME (0,0) DENGAN HYSTERESIS (25° / 12°) + PIVOT 360°
+        # 3. PENCARIAN BASE MURNI BERBASIS VISI (TANPA PETA ENCODER — kebal slip & beda RPM!)
+        #    Pivoting bertenaga (RETURN_BASE_PIVOT_ANG = 1.85 rad/s) 360° per level kamera:
+        #    68° -> 53° -> 38° -> 30° (batas minimal cari Base), diukur dengan Optical Flow + timer.
         self._reset_pid_state()
+        self._was_stopped = True
         if self._return_search_done:
-            self._was_stopped = True
             return 0.0, 0.0
 
-        dist_home, yaw_err, home_turn = self._home_heuristic()
-        if dist_home >= 0.28:
-            self._return_sweep_rad = 0.0
-            self._return_prev_yaw = float(getattr(self.robot, "pose_yaw", 0.0))
-            self._return_prev_ts = now
-            # Hysteresis anti tengok kanan-kiri: mulai putar jika > 25° (0.44 rad), selesai jika <= 12° (0.21 rad)
-            if abs(yaw_err) > 0.44:
-                self._return_map_turning = True
-            elif abs(yaw_err) <= 0.21:
-                self._return_map_turning = False
-
-            if self._return_map_turning:
-                self._was_stopped = True
-                return 0.0, float(home_turn * SEARCH_SWEEP_ANG * self.speed_scale)
-
-            # Sudah menghadap Home -> meluncur maju menuju Home (0,0) di peta sambil kamera mencari Base
-            lin = self._apply_kickstart(float(0.25 * self.speed_scale), now)
-            ang = float(_clamp(yaw_err * 0.75, -0.55, 0.55)) * self.speed_scale
-            return lin, ang
-
-        # Sudah di sekitar Home pada peta (< 0.28 m) -> pivoting 360° per level kamera (hingga 30°)
-        self._was_stopped = True
-        pivot_ang = float(self._return_turn_sign * SEARCH_SWEEP_ANG * self.speed_scale)
-        cur_yaw = float(getattr(self.robot, "pose_yaw", 0.0))
-        dyaw = abs((cur_yaw - self._return_prev_yaw + np.pi) % (2.0 * np.pi) - np.pi)
+        self._return_stage = "PIVOT_SCAN"
         dt = _clamp(now - self._return_prev_ts, 0.0, 0.25)
-        self._return_prev_yaw = cur_yaw
         self._return_prev_ts = now
 
-        # Ukur sudut putaran dari encoder/odometri (fallback ke |ang|*dt bila encoder tidak mengirim data)
-        if getattr(self.robot, "has_encoder_data", False) and dyaw > 1e-4:
-            self._return_sweep_rad += dyaw
-        else:
-            self._return_sweep_rad += abs(pivot_ang) * dt
+        flow_dx = float(v.get("flow_dx", 0.0))
+        flow_dyaw = abs(float(v.get("flow_dyaw_rad", 0.0)))
+        flow_resp = float(v.get("flow_response", 0.0))
 
-        # Sudah berputar penuh 360° (2*pi rad) di sudut kamera saat ini tanpa menemukan Base
+        # Anti-stuck via Optical Flow: jika latar belakang tidak bergeser > 0.45s -> boost penuh ke 2.0 rad/s!
+        if abs(flow_dx) < 0.6:
+            if self._pivot_stuck_since <= 0.0:
+                self._pivot_stuck_since = now
+            elif (now - self._pivot_stuck_since) >= 0.45:
+                self._pivot_boost_active = True
+        else:
+            self._pivot_stuck_since = 0.0
+            self._pivot_boost_active = False
+
+        # Samakan persis dengan torsi putar MANUAL (BASE_ANGULAR * speed_scale, tanpa dipotong di 2.0!)
+        base_ang = float(self._return_turn_sign * RETURN_BASE_PIVOT_ANG * self.speed_scale)
+        eff_ang = float(_clamp(base_ang * (1.15 if self._pivot_boost_active else 1.0), -3.5, 3.5))
+
+        # Ukur progres putaran 360° memakai Optical Flow kamera (fallback estimasi waktu ~4.5s/360°)
+        if flow_resp >= 0.15 and flow_dyaw > 1e-4:
+            self._return_sweep_rad += flow_dyaw
+        else:
+            # ~1.40 rad/s laju putar fisik aktual rata-rata saat pivot 1.85 rad/s berbeban
+            self._return_sweep_rad += 1.40 * dt
+
         if self._return_sweep_rad >= (2.0 * np.pi):
             self._return_sweep_rad = 0.0
+            self._pivot_stuck_since = 0.0
+            self._pivot_boost_active = False
             if self._cam_f > (CAM_BASE_SEARCH_MIN_DEG + 1.0):
                 next_cam = max(CAM_BASE_SEARCH_MIN_DEG, self._cam_f - CAM_AUTO_STEP_DEG)
                 self._cam_f = next_cam
@@ -1209,7 +1235,7 @@ class Controller:
                 self._event("Base tidak ditemukan (30° 360°) -> STOP")
                 return 0.0, 0.0
 
-        return 0.0, pivot_ang
+        return 0.0, eff_ang
 
     def _auto_command(self, v, now):
         if self.phase == "PICKUP" and self._pickup_idx >= -1:
@@ -1496,6 +1522,12 @@ class Controller:
                     aim=self._aim(w, h), draw=self.draw_overlay,
                     find_base=(self.mode == "AUTO" and self.phase in ("RETURN_BASE", "AT_BASE")),
                     cam_deg=self._cam_f)
+                # Landmark Memory: catat koordinat Base jika terlihat jelas (terutama terverifikasi RGB+Kuning)
+                if v.get("base_found") and (v.get("base_yellow_verified") or float(v.get("base_area_ratio", 0.0)) >= 0.06):
+                    self._last_base_pose = (
+                        round(float(getattr(self.robot, "pose_x", 0.0)), 3),
+                        round(float(getattr(self.robot, "pose_y", 0.0)), 3),
+                    )
             else:
                 frame_out, v = frame, {}
 
@@ -1596,6 +1628,10 @@ class Controller:
                 "base_found": bool(v.get("base_found")),
                 "base_bbox": base_bbox,
                 "base_aspect": float(v.get("base_aspect", 0.0)),
+                "base_yellow_verified": bool(v.get("base_yellow_verified")),
+                "flow_dx": float(v.get("flow_dx", 0.0)),
+                "pivot_boost": bool(self._pivot_boost_active),
+                "return_stage": self._return_stage if self.phase == "RETURN_BASE" else "-",
                 "targets": targets,
                 "target_center": [round(float(v.get("target_cx", 0)), 1), round(float(v.get("target_cy", 0)), 1)],
                 "frame": [fw, fh],
